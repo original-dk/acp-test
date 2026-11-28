@@ -3,44 +3,31 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from acp_stairs.curriculum import PhaseCurriculum
+from acp_stairs.curriculum import EpisodePhaseCurriculum
 from acp_stairs.genesis_env import GenesisTracker
 
 
-def test_curriculum_counts_entire_batch_not_lucky_suffix():
-    curriculum = PhaseCurriculum(.9, minimum_episodes=4096)
-    # The last 20 could all be successful, but the batch is only 20/4096.
-    curriculum.observe(20, 4096)
-    assert curriculum.success_rate == pytest.approx(20/4096)
-    assert not curriculum.advance(all_environments_observed=True)
-    # The actual reported 95.5% success must not pass a 99% threshold.
-    curriculum.observe(3242, 3396)
-    assert not curriculum.advance(all_environments_observed=True)
+def test_episode_csi_uses_progress_not_population_success_rate():
+    from acp_stairs.curriculum import EpisodePhaseCurriculum
+    curriculum = EpisodePhaseCurriculum(4, .85, "cpu")
+    reached = curriculum.observe(torch.arange(4), torch.tensor([.995, .8, .99, 1.]),
+                                 torch.tensor([False, True, True, False]))
+    assert reached.tolist() == [True, False, False, True]
+    torch.testing.assert_close(curriculum.phases, torch.tensor([.8, .9, .9, .8]))
+    report = curriculum.report()
+    assert report["curriculum_advanced"] == 2 and report["curriculum_retreated"] == 2
+    assert report["curriculum_promoted"]
+    assert not curriculum.report()["curriculum_promoted"]
 
 
-def test_curriculum_advances_once_then_needs_new_evidence():
-    curriculum = PhaseCurriculum(.9, 4096)
-    curriculum.observe(4096, 4096)
-    assert not curriculum.advance(all_environments_observed=False)
-    assert curriculum.advance(all_environments_observed=True)
-    assert curriculum.phase == pytest.approx(.85)
-    assert curriculum.generation == 1
-    assert curriculum.episodes == 0
-    assert not curriculum.advance(all_environments_observed=True)
-
-
-def test_old_phase_successes_do_not_promote_new_phase():
-    env = GenesisTracker.__new__(GenesisTracker)
-    env.curriculum = PhaseCurriculum(.9, 4)
-    env.curriculum.set_phase(.85)
-    env.episode_generation = torch.tensor([0, 0, 1, 1])
-    env.curriculum_seen = torch.zeros(4, dtype=torch.bool)
-    eligible = env.record_completed(torch.arange(4), torch.tensor([True, True, False, False]))
-    assert eligible.tolist() == [False, False, True, True]
-    assert env.curriculum.episodes == 2
-    assert env.curriculum.successes == 0
-    assert env.curriculum_seen.tolist() == [False, False, True, True]
-    assert not env.advance_curriculum()["curriculum_promoted"]
+def test_csi_failure_recovers_easier_phase_and_clamps_boundaries():
+    from acp_stairs.curriculum import EpisodePhaseCurriculum
+    curriculum = EpisodePhaseCurriculum(2, .98, "cpu")
+    curriculum.observe(torch.arange(2), torch.zeros(2), torch.ones(2, dtype=torch.bool))
+    torch.testing.assert_close(curriculum.phases, torch.full((2,), .99))
+    curriculum.phases.zero_()
+    curriculum.observe(torch.arange(2), torch.ones(2), torch.zeros(2, dtype=torch.bool))
+    assert not curriculum.phases.any()
 
 
 def action_environment():
@@ -143,8 +130,10 @@ def test_extra_contact_is_penalized_and_moving_drift_reduces_reward():
 
 def test_reset_records_actual_controller_target_as_previous_action():
     env = GenesisTracker.__new__(GenesisTracker)
-    env.curriculum = PhaseCurriculum(.9, 2)
+    from acp_stairs.curriculum import EpisodePhaseCurriculum
+    env.curriculum = EpisodePhaseCurriculum(2, .9, "cpu")
     env.device = torch.device("cpu")
+    env.config = {"diagnostics": False}
     env.index = torch.zeros(2, dtype=torch.long)
     env.start_index = env.index.clone(); env.episode_generation = env.index.clone()
     qpos = torch.zeros(10, 36); qpos[:, 2:4] = 1; qpos[:, 7:] = .4
@@ -171,3 +160,30 @@ def test_reset_records_actual_controller_target_as_previous_action():
     torch.testing.assert_close(reconstructed, targets[:, env.active])
     torch.testing.assert_close(env.previous, env.before_previous)
     torch.testing.assert_close(env.history[:, :, -23:], env.previous[:, None].expand(-1, 5, -1))
+
+
+def test_configurable_curriculum_step():
+    curriculum = EpisodePhaseCurriculum(2, .85, "cpu", phase_step=.01)
+    curriculum.observe(torch.arange(2), torch.tensor([1., .5]), torch.tensor([False, True]))
+    torch.testing.assert_close(curriculum.phases, torch.tensor([.84, .86]))
+    with pytest.raises(ValueError):
+        EpisodePhaseCurriculum(2, .9, "cpu", phase_step=0)
+
+
+def test_critic_scan_contains_187_heights_not_561_xyz_values():
+    env = GenesisTracker.__new__(GenesisTracker)
+    env.num_envs = 2; env.device = torch.device("cpu"); env.critic_dim = 353
+    env.active = list(range(23)); env.default = torch.zeros(29)
+    env.previous = torch.zeros(2, 23); env.history = torch.zeros(2, 5, 75)
+    env.index = torch.zeros(2, dtype=torch.long); env.lookahead = torch.ones(2, dtype=torch.long)
+    env.observation_clip = 100.
+    env.stairs = dict(start_x=1., count=3, run=.3, rise=.1, width=1., landing=.5)
+    qpos = torch.zeros(2, 36); qpos[:, 2:4] = 1.
+    env.ref = dict(qpos=qpos, qvel=torch.zeros(2, 35), body_positions=torch.zeros(2, 9, 3),
+                   contact_flags=torch.zeros(2, 9), contact_targets=torch.zeros(2, 9, 3),
+                   target_valid=torch.ones(2, 9))
+    env.state = lambda: (qpos[:, :3], qpos[:, 3:7], torch.zeros(2, 3), torch.zeros(2, 3),
+                         qpos[:, 7:], torch.zeros(2, 29))
+    actor, critic = env.observations()
+    assert actor.shape == (2, 468) and critic.shape == (2, 353)
+    torch.testing.assert_close(critic[:, 75:262], torch.ones(2, 187))

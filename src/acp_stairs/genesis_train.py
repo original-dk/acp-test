@@ -34,11 +34,13 @@ def train(config, reference, resume=None):
             for key in ("source_sha256", "asset_sha256", "stairs", "active_indices", "zoffset_m"):
                 if saved["reference_metadata"][key] != env.meta[key]:
                     raise ValueError(f"Resume reference mismatch: {key}")
-        if saved.get("training_semantics_version") != 3 or "rsl_rl" not in saved:
-            raise ValueError("This checkpoint uses the retired PPO implementation. Start a new training run.")
+        if saved.get("training_semantics_version") != 4 or "rsl_rl" not in saved:
+            raise ValueError("CSI and critic layout changed. Start a new training run; use diagnose.py to probe old checkpoints.")
         updater.algorithm.load(saved["rsl_rl"], load_cfg=None, strict=True)
         iteration = saved["iteration"]; steps = saved["steps"]
         env.phase = saved["curriculum_phase"]
+        env.curriculum.phases.copy_(saved["curriculum_phases"].to(env.device))
+        env.curriculum.best = env.curriculum.phases.min().item()
         torch.set_rng_state(saved["torch_rng"].cpu())
         random.setstate(saved["python_rng"]); np.random.set_state(saved["numpy_rng"])
         if env.device.type == "cuda" and saved.get("cuda_rng") is not None:
@@ -53,7 +55,7 @@ def train(config, reference, resume=None):
                     algorithm="ACP Stage 1 PPO (RSL-RL 6.0.0)",
                     ppo_backend="rsl_rl",
                     rsl_rl_version="6.0.0",
-                    training_semantics_version=3,
+                    training_semantics_version=4,
                     reward_log_units="weighted contribution per control step, including dt=0.02",
                     deviations=["Genesis instead of Isaac Lab", "readable-mimic PD and armature",
                                 "six wrists held at zero by PD, 23 policy actions",
@@ -63,17 +65,22 @@ def train(config, reference, resume=None):
                                 "contact sensor ownership is closest-ancestor grouping"])
     (run / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     (ROOT / "output/latest_genesis_run.txt").write_text(str(run), encoding="utf-8")
-    def save(i):
+    def save(i, filename="checkpoint.pt"):
         payload = dict(rsl_rl=updater.algorithm.save(), config=config,
                        reference_metadata=env.meta, reference=str(Path(reference).resolve()),
                        iteration=i, steps=steps, curriculum_phase=env.phase,
-                       training_semantics_version=3,
+                       curriculum_phases=env.curriculum.phases.clone(), training_semantics_version=4,
                        torch_rng=torch.get_rng_state(), python_rng=random.getstate(), numpy_rng=np.random.get_state(),
                        cuda_rng=torch.cuda.get_rng_state_all() if env.device.type == "cuda" else None)
         temporary = run / "checkpoint.tmp"
-        torch.save(payload, temporary); temporary.replace(run / "checkpoint.pt")
+        torch.save(payload, temporary); temporary.replace(run / filename)
     print(f"Training output: {run}", flush=True)
     state = env.observations()
+    from .diagnostics import FlightRecorder
+    recorder = FlightRecorder(run, config)
+    if config.get("diagnostics", True):
+        updater.diagnostic_dir = run
+    previous_reward = None
     clock = time.perf_counter()
     try:
         with (run / "metrics.csv").open("w", newline="", encoding="utf-8") as file:
@@ -89,10 +96,13 @@ def train(config, reference, resume=None):
                 term_totals = {}
                 action_diagnostics = dict(proposed_action_max=0., applied_action_max=0.,
                                           action_clip_fraction=0., observation_clip_fraction=0.)
-                for _ in range(config["rollout_steps"]):
+                for rollout_step in range(config["rollout_steps"]):
+                    before = (env.index.clone(), env.age.clone())
                     with torch.no_grad():
                         action = updater.act(state)
+                    recorder.begin_step(i, rollout_step, env, state, action)
                     following, reward, done, info = env.step(action)
+                    recorder.record(i, rollout_step, env, updater, state, action, following, reward, done, info, before)
                     if not torch.isfinite(following[0]).all() or not torch.isfinite(reward).all():
                         raise FloatingPointError("Nonfinite Genesis rollout")
                     updater.process_step(following, reward, done)
@@ -111,9 +121,21 @@ def train(config, reference, resume=None):
                             action_diagnostics[key] = max(action_diagnostics[key], info[key].max().item())
                         else:
                             action_diagnostics[key] += info[key].mean().item()/config["rollout_steps"]
+                rollout_reward = torch.stack(rewards).mean().item()
+                if action_diagnostics["proposed_action_max"] > config.get("diagnostic_action_threshold", 10.):
+                    recorder.capture(i, "raw_action_threshold_before_update", updater, env)
+                elif previous_reward is not None and rollout_reward < previous_reward-.08:
+                    recorder.capture(i, "reward_drop_before_update", updater, env)
                 losses = updater.update(state)
+                if losses["kl_early_stop"]:
+                    recorder.capture(i, "ppo_update_rejected", updater, env)
+                previous_reward = rollout_reward
+                recorder.flush()
                 curriculum_report = env.advance_curriculum()
                 steps += config["rollout_steps"]*env.num_envs
+                if curriculum_report["curriculum_promoted"]:
+                    save(i, f"curriculum_{i:06d}.pt")
+                    print(f"CSI reached new minimum phase {curriculum_report['curriculum_phase_min']:.2f} at iteration {i}; saved checkpoint", flush=True)
                 row = dict(iteration=i, steps=steps, mean_reward=torch.stack(rewards).mean().item(),
                            episodes=len(success), current_phase_episodes=len(current_success),
                            remaining_clip_success=float(np.mean(current_success)) if current_success else "",
@@ -133,15 +155,19 @@ def train(config, reference, resume=None):
                 if writer is None:
                     writer = csv.DictWriter(file, fieldnames=list(row)); writer.writeheader()
                 writer.writerow(row); file.flush()
-                if i % log_interval == 0 or i == config["iterations"]:
-                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "proposed_action_max", "applied_action_max", "action_clip_fraction", "observation_clip_fraction", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs")}), flush=True)
+                if i % log_interval == 0 or i == config["iterations"] or curriculum_report["curriculum_promoted"] or losses["kl_early_stop"]:
+                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "curriculum_phase_min", "curriculum_phase_max", "curriculum_advanced", "curriculum_retreated", "pre_update_kl_max", "stored_logprob_error_max", "policy_std_min", "post_update_kl_max", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "proposed_action_max", "applied_action_max", "action_clip_fraction", "observation_clip_fraction", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs")}), flush=True)
                 iteration = i
                 if i == 1 or i % config["checkpoint_interval"] == 0: save(i)
             save(iteration)
     except KeyboardInterrupt:
         save(iteration)
         print("Interrupted; saved latest completed PPO update.", flush=True)
+    except Exception:
+        recorder.capture(i, "training_exception", updater, env, force=True)
+        raise
     finally:
+        recorder.close()
         env.close()
     return run
 
@@ -152,7 +178,7 @@ def evaluate(config, reference, checkpoint, video=None):
     env = GenesisTracker(config, reference, render=bool(video))
     for key in ("source_sha256", "asset_sha256", "stairs", "active_indices", "zoffset_m"):
         if saved["reference_metadata"][key] != env.meta[key]: raise ValueError(f"Evaluation mismatch: {key}")
-    if saved.get("training_semantics_version") != 3 or "rsl_rl" not in saved:
+    if saved.get("training_semantics_version") != 4 or "rsl_rl" not in saved:
         env.close()
         raise ValueError("Evaluation requires a new RSL-RL checkpoint; old PPO checkpoints are not supported.")
     from .rsl_update import RslPPOUpdater

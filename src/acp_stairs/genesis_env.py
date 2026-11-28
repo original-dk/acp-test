@@ -8,18 +8,21 @@ import numpy as np
 import torch
 
 from .genesis_data import digest
-from .curriculum import PhaseCurriculum
+from .curriculum import EpisodePhaseCurriculum
 from .scene import ROOT, settings
 from .torch_geometry import height_field, local, quat_matrix, yaw_matrix
 
 
 class GenesisTracker:
     actor_dim = 468
-    critic_dim = 727
+    critic_dim = 353
 
     def __init__(self, config, reference, render=False):
         import genesis as gs
         self.gs = gs; self.config = config
+        self.critic_dim = config.get("critic_dim", 353)
+        if self.critic_dim not in (353, 727):
+            raise ValueError("Expected 353 critic features (727 only for legacy diagnostic probes)")
         self.action_clip = float(config.get("action_clip", 10.))
         self.observation_clip = float(config.get("observation_clip", 100.))
         if self.action_clip <= 0 or self.observation_clip <= 0:
@@ -127,11 +130,9 @@ class GenesisTracker:
         self.last_body_velocity = self.last_body.clone()
         self.age = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         self.lookahead = torch.zeros_like(self.index)
-        self.curriculum = PhaseCurriculum(config["initial_phase"],
-                                         max(self.num_envs, config["curriculum_success_window"]))
-        self.episode_generation = torch.zeros_like(self.index)
+        self.curriculum = EpisodePhaseCurriculum(self.num_envs, config["initial_phase"], self.device,
+                                                 config.get("curriculum_phase_step", .05))
         self.start_index = torch.zeros_like(self.index)
-        self.curriculum_seen = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.episode_return = torch.zeros(self.num_envs, device=self.device)
         self.reset(self.all_indices)
         fk_error = (self.robot.get_links_pos(self.body_indices)-self.ref["body_positions"][self.index]).abs().max().item()
@@ -144,38 +145,34 @@ class GenesisTracker:
 
     @property
     def phase(self):
-        return self.curriculum.phase
+        return self.curriculum.phases.mean().item()
 
     @phase.setter
     def phase(self, value):
-        self.curriculum.set_phase(value)
-        self.curriculum_seen.zero_()
+        self.curriculum.phases.fill_(value)
+        self.curriculum.best = float(value)
 
     def advance_curriculum(self):
-        report = dict(curriculum_success_rate=self.curriculum.success_rate,
-                      curriculum_episodes=self.curriculum.episodes,
-                      curriculum_coverage=self.curriculum_seen.float().mean().item())
-        promoted = self.curriculum.advance(bool(self.curriculum_seen.all().item()))
-        if promoted: self.curriculum_seen.zero_()
-        return dict(report, curriculum_promoted=promoted)
+        return self.curriculum.report()
 
     def record_completed(self, ids, successes):
-        eligible = self.episode_generation[ids] == self.curriculum.generation
-        self.curriculum_seen[ids[eligible]] = True
-        self.curriculum.observe(int(successes[eligible].sum().item()), int(eligible.sum().item()))
-        return eligible
+        # .99 is trajectory progress, NOT an aggregate success-rate threshold.
+        progress = self.index[ids].float()/(len(self.ref["qpos"])-1)
+        self.curriculum.observe(ids, progress, ~successes)
+        return torch.ones(len(ids), dtype=torch.bool, device=self.device)
 
     def state(self):
         return (self.robot.get_pos(), self.robot.get_quat(), self.robot.get_vel(), self.robot.get_ang(),
                 self.robot.get_dofs_position(self.dofs), self.robot.get_dofs_velocity(self.dofs))
 
     def reset(self, ids, phase=None):
-        if len(ids) == 0: return
-        start_phase = self.phase if phase is None else phase
-        self.index[ids] = int(start_phase*(len(self.ref["qpos"])-1))
+        if len(ids) == 0:
+            self.last_reset_report = {}
+            return
+        start_phase = self.curriculum.phases[ids] if phase is None else torch.full_like(self.curriculum.phases[ids], phase)
+        self.index[ids] = (start_phase*(len(self.ref["qpos"])-1)).long()
         self.index[ids] = self.index[ids].clamp(0, len(self.ref["qpos"])-2)
         self.start_index[ids] = self.index[ids]
-        self.episode_generation[ids] = self.curriculum.generation if phase is None else -1
         ref = self.ref["qpos"][self.index[ids]]
         velocity = self.ref["qvel"][self.index[ids]]
         qpos = self.robot.get_qpos()[ids].clone()
@@ -192,7 +189,22 @@ class GenesisTracker:
         self.lookahead[ids] = torch.randint(25, 76, (len(ids),), device=self.device)
         self.last_body[ids] = self.robot.get_links_pos(self.body_indices)[ids]
         self.last_body_velocity[ids] = 0
-        prop = self.proprio(self.state())
+        state = self.state()
+        if self.config.get("diagnostics", True):
+            pos, quat, vel, ang, q, dq = state
+            expected_ang = (quat_matrix(ref[:, 3:7]) @ velocity[:, 3:6, None]).squeeze(-1)
+            self.last_reset_report = dict(count=len(ids), frame_min=int(self.index[ids].min()),
+                frame_max=int(self.index[ids].max()),
+                position_error_max=(pos[ids]-ref[:, :3]).abs().max().item(),
+                joint_error_max=(q[ids]-ref[:, 7:]).abs().max().item(),
+                joint_velocity_error_max=(dq[ids]-velocity[:, 6:]).abs().max().item(),
+                linear_velocity_error_max=(vel[ids]-velocity[:, :3]).abs().max().item(),
+                angular_velocity_world_error_max=(ang[ids]-expected_ang).abs().max().item())
+            if max(self.last_reset_report[k] for k in ("position_error_max", "joint_error_max", "joint_velocity_error_max")) > 1e-4:
+                raise RuntimeError(f"Reset state does not match reference: {self.last_reset_report}")
+        else:
+            self.last_reset_report = {}
+        prop = self.proprio(state)
         self.history[ids] = prop[ids, None].expand(-1, 5, -1)
 
     def proprio(self, state):
@@ -226,14 +238,15 @@ class GenesisTracker:
         rel = yaw.transpose(-1, -2) @ yaw_matrix(reference_goal[:, 3:7])
         heading = torch.atan2(rel[:, 1, 0], rel[:, 0, 0])
         actor = torch.cat((self.history.flatten(1), heights, target.flatten(1), xy, heading[:, None]), -1)
-        bigscan = local(self.scan(pos, yaw, 17, 11), pos, yaw)
+        scan_points = self.scan(pos, yaw, 17, 11)
+        bigscan = (pos[:, 2, None]-scan_points[..., 2]) if self.critic_dim == 353 else local(scan_points, pos, yaw)
         ref = self.ref["qpos"][k]; refv = self.ref["qvel"][k]
         refbody = local(self.ref["body_positions"][k], ref[:, :3], yaw_matrix(ref[:, 3:7]))
         ref_ang_world = (quat_matrix(ref[:, 3:7]) @ refv[:, 3:6, None]).squeeze(-1)
         refkin = torch.cat((refv[:, :3], ref_ang_world, ref[:, 7:][:, self.active], refv[:, 6:][:, self.active]), -1)
         critic = torch.cat((self.proprio(state), bigscan.flatten(1), vel, refkin,
                             refbody.flatten(1), self.ref["contact_flags"][k]), -1)
-        if actor.shape[-1] != 468 or critic.shape[-1] != 727:
+        if actor.shape[-1] != 468 or critic.shape[-1] != self.critic_dim:
             raise ValueError(f"Observation dimensions: {actor.shape}, {critic.shape}")
         if not torch.isfinite(actor).all() or not torch.isfinite(critic).all():
             raise FloatingPointError("Nonfinite observation before clipping; aborting corrupted rollout")
@@ -321,7 +334,7 @@ class GenesisTracker:
         height_failure = pos[:, 2] < .15
         numerical_failure = ~torch.isfinite(pos).all(-1) | ~torch.isfinite(reward)
         failed = position_failure | rotation_failure | height_failure | numerical_failure
-        complete = self.index >= len(self.ref["qpos"])-1
+        complete = self.index.float()/(len(self.ref["qpos"])-1) >= .99
         done = failed | complete
         self.before_previous = self.previous.clone(); self.previous = action.clone()
         self.history = torch.roll(self.history, -1, dims=1)
@@ -336,7 +349,9 @@ class GenesisTracker:
                     height_failure=height_failure[ids], numerical_failure=numerical_failure[ids],
                     episode_return=self.episode_return[ids].clone(),
                     completed_frames=self.index[ids].clone(), finished_env_ids=ids,
-                    final_base_position=pos.clone())
+                    final_base_position=pos.clone(), measured_contacts=measured.clone(),
+                    target_joint_position=target.clone(), applied_action=action.clone(),
+                    terminal_rotation_error=angle.clone())
         info["proposed_action_max"] = proposed.abs().amax(-1)
         info["applied_action_max"] = action.abs().amax(-1)
         info["action_clip_fraction"] = ((proposed-action).abs() > 1e-5).float().mean(-1)

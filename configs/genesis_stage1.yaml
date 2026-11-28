@@ -30,7 +30,12 @@ motion_yaw: 180
 contact_tolerance: 0.015
 max_reference_penetration: 0.06
 initial_phase: 0.9
-curriculum_success_window: 20 # minimum; effective window >= num_envs, whole completion batches
+curriculum_phase_step: 0.05 # S4: per-episode +/- step, completion phase >= 0.99
+critic_dim: 353 # S3: 75 + 187 height values + 3 + 52 + 27 + 9
 failure_position_error: 0.6
 failure_rotation_error: 1.2
 noise: false # domain randomization / observation noise not yet implemented
+
+diagnostics: true
+diagnostic_action_threshold: 10.0
+diagnostic_max_bundles: 3

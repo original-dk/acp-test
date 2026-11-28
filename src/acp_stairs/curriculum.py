@@ -1,40 +1,37 @@
-"""Order-independent episode statistics for a single reference-phase curriculum."""
-from collections import deque
+"""Per-environment episode-based backward initialization (ACP Table S4)."""
+import torch
 
 
-class PhaseCurriculum:
-    def __init__(self, phase, minimum_episodes, threshold=.99):
-        self.phase = float(phase)
-        self.minimum_episodes = int(minimum_episodes)
-        self.threshold = float(threshold)
-        self.generation = 0
-        self.batches = deque()
-        self.successes = 0
-        self.episodes = 0
+class EpisodePhaseCurriculum:
+    """ACP S4: adjust each finished episode's reset phase, with failure fallback."""
+    def __init__(self, num_envs, initial_phase, device, phase_step=.05):
+        if not 0 <= initial_phase <= .99 or not 0 < phase_step <= 1:
+            raise ValueError("Invalid CSI phase or phase step")
+        self.phases = torch.full((num_envs,), float(initial_phase), device=device)
+        self.phase_step = phase_step
+        self.advanced = self.retreated = self.completed = 0
+        self.best = float(initial_phase)
+        self.seen = torch.zeros(num_envs, dtype=torch.bool, device=device)
 
-    def observe(self, successes, episodes):
-        if episodes == 0: return
-        if not 0 <= successes <= episodes:
-            raise ValueError("Invalid episode counts")
-        self.batches.append((int(successes), int(episodes)))
-        self.successes += successes; self.episodes += episodes
-        # Keep whole completion batches: never pick a lucky suffix by environment ID.
-        while self.episodes-self.batches[0][1] >= self.minimum_episodes:
-            success, count = self.batches.popleft()
-            self.successes -= success; self.episodes -= count
+    def observe(self, ids, terminal_phase, failed):
+        reached = (terminal_phase >= .99) & ~failed
+        self.phases[ids] = (self.phases[ids]+torch.where(reached, -self.phase_step, self.phase_step)).clamp(0, .99)
+        self.advanced += int(reached.sum())
+        self.retreated += int((~reached).sum())
+        self.completed += len(ids)
+        self.seen[ids] = True
+        return reached
 
-    @property
-    def success_rate(self):
-        return self.successes/self.episodes if self.episodes else None
-
-    def advance(self, all_environments_observed):
-        ready = (all_environments_observed and self.episodes >= self.minimum_episodes
-                 and self.success_rate >= self.threshold and self.phase > 0.)
-        if ready:
-            self.set_phase(max(0., round(self.phase-.05, 8)))
-        return bool(ready)
-
-    def set_phase(self, phase):
-        self.phase = float(phase)
-        self.generation += 1
-        self.batches.clear(); self.successes = 0; self.episodes = 0
+    def report(self):
+        minimum, maximum = self.phases.min().item(), self.phases.max().item()
+        promoted = minimum < self.best-1e-6
+        self.best = min(self.best, minimum)
+        result = dict(curriculum_success_rate=self.advanced/self.completed if self.completed else None,
+                      curriculum_episodes=self.completed, curriculum_coverage=self.seen.float().mean().item(),
+                      curriculum_promoted=promoted, curriculum_phase_min=minimum,
+                      curriculum_phase_max=maximum, curriculum_advanced=self.advanced,
+                      curriculum_retreated=self.retreated,
+                      curriculum_phase_histogram=torch.histc(self.phases, bins=20, min=0, max=1).long().tolist())
+        self.advanced = self.retreated = self.completed = 0
+        self.seen.zero_()
+        return result
