@@ -14,7 +14,29 @@
 - 接触目标在 root yaw frame 内编码，无效部位在坐标转换后清零。在线接触标签用 Genesis 各链接净接触力的世界垂直分量，1 N 阈值并汇总四个子步；自碰撞关闭。
 - checkpoint 保存 Actor、Critic、优化器、更新数、交互步数、CSI phase、随机数状态和数据来源。恢复时重新初始化进行中的 episode，不保证逐步位级重现。
 
-## 本机运行
+## Ubuntu 服务器：uv 安装与 CUDA 短训
+
+所有命令在本项目根目录执行；Ubuntu 不使用 `setup.ps1` 或现有 Windows 虚拟环境。先确认服务器已安装 uv、NVIDIA 驱动，以及可读取的 readable-mimic 源码和机器人资源：
+
+```bash
+uv --version
+nvidia-smi
+export READABLE_MIMIC_ROOT=/path/to/readable-mimic
+uv python install 3.11
+uv sync --project runtimes/genesis --python 3.11 --locked
+```
+
+直接使用 uv 安装和检查 CUDA，无需运行安装脚本：
+
+```bash
+uv python install 3.11
+uv sync --project runtimes/genesis --python 3.11 --locked
+uv run --project runtimes/genesis python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))'
+```
+
+安装环境在 `runtimes/genesis/.venv`，后续使用 `uv run --project runtimes/genesis ...`，不用手动激活。Git 不包含动作 CSV，服务器另放入 `data/raw/CMU__83__83_35_stageii.csv`，或使用已包含该 CSV 的上传包。readable-mimic 的数据仍直接引用、不复制。
+
+## Windows 本机 CPU 验证（可选，Ubuntu 跳过）
 
 直接复用已存在的 Genesis Python，不修改它的包或数据：
 
@@ -50,14 +72,16 @@ python scripts/package_server.py
 ```bash
 cd /path/to/acp-test
 export READABLE_MIMIC_ROOT=/path/to/readable-mimic
-export NUM_ENVS=4096
-export ITERATIONS=5000
-bash scripts/train_genesis_cuda.sh
+uv run --project runtimes/genesis python -m acp_stairs.genesis_train prepare \
+  --readable-mimic-root "$READABLE_MIMIC_ROOT"
+uv run --project runtimes/genesis python -m acp_stairs.genesis_train train \
+  --device cuda:0 --num-envs 4096 --iterations 5000 \
+  --readable-mimic-root "$READABLE_MIMIC_ROOT"
 ```
 
 独立 uv 环境位于 `runtimes/genesis/.venv`，不影响现有 MuJoCo 环境。版本锁定 Genesis 1.4.5、PyTorch 2.9.0、MuJoCo 3.11.0、Pillow 11.3.0；Linux 从 PyTorch cu128 索引安装。需要支持 CUDA 12.8 wheel 的 NVIDIA 驱动和足够显存。脚本先检查 `torch.cuda.is_available()`，显式要求 CUDA 时不会静默退回 CPU。
 
-初次建议先 `NUM_ENVS=64 ITERATIONS=10` 验证服务器环境，再增加并行数；论文 Stage 1 是每 worker 12,000 环境，本实现可用 `NUM_ENVS=12000`，是否容纳应由实际显存决定。目前是单 GPU/单进程，不包含论文的多 worker 分布式更新。
+初次建议先 `--num-envs 64 --iterations 10` 验证服务器环境，再增加并行数；论文 Stage 1 是每 worker 12,000 环境，本实现可用 `--num-envs 12000`，是否容纳应由实际显存决定。目前是单 GPU/单进程，不包含论文的多 worker 分布式更新。
 
 GPU 数学与 PPO 单元测试（会分别执行 CPU 和 CUDA 两组）：
 
@@ -65,7 +89,7 @@ GPU 数学与 PPO 单元测试（会分别执行 CPU 和 CUDA 两组）：
 uv run --project runtimes/genesis --with pytest pytest -q tests/test_genesis_math.py
 ```
 
-不使用脚本时：
+安装后准备数据和训练：
 
 ```bash
 uv sync --project runtimes/genesis --locked
@@ -79,7 +103,10 @@ uv run --project runtimes/genesis python -u -m acp_stairs.genesis_train train \
 恢复训练（`iterations` 表示最终目标更新数，不是额外更新数）：
 
 ```bash
-bash scripts/train_genesis_cuda.sh --resume output/genesis_runs/<run>/checkpoint.pt
+uv run --project runtimes/genesis python -m acp_stairs.genesis_train train \
+  --device cuda:0 --num-envs 4096 --iterations 5000 \
+  --readable-mimic-root "$READABLE_MIMIC_ROOT" \
+  --resume output/genesis_runs/<run>/checkpoint.pt
 ```
 
 换服务器后重新 prepare，再指定新模型路径。恢复检查动作和模型 SHA256、关节索引、台阶配置和对齐高度，绝对路径可以变化。

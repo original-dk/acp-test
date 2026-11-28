@@ -21,7 +21,26 @@ uv run acp-stairs play-csv data/raw/CMU__83__83_35_stageii.csv --fps 30 --video 
 
 这是 `qpos + mj_forward` 的参考轨迹播放，不是 PPO 控制或动力学验证。更改楼梯后旧的 NPZ 数据场景哈希失效，若需训练应重新处理。
 
-## 环境安装
+## Ubuntu CUDA 服务器安装（uv）
+
+Ubuntu 服务器使用 Bash 和独立 uv 环境，不运行 `.ps1`。在项目根目录执行：
+
+```bash
+export READABLE_MIMIC_ROOT=/path/to/readable-mimic
+uv python install 3.11
+uv sync --project runtimes/genesis --python 3.11 --locked
+uv run --project runtimes/genesis python -m acp_stairs.genesis_train prepare \
+  --readable-mimic-root "$READABLE_MIMIC_ROOT"
+uv run --project runtimes/genesis python -m acp_stairs.genesis_train train \
+  --device cuda:0 --num-envs 64 --iterations 10 \
+  --readable-mimic-root "$READABLE_MIMIC_ROOT"
+```
+
+直接使用 uv 安装与运行，无需安装脚本或激活虚拟环境；机器人资产直接引用服务器现有路径。当前 CSV 需放在 `data/raw/CMU__83__83_35_stageii.csv`（Git 默认忽略动作文件，上传包内已包含）。短训通过后可改为 `--num-envs 4096 --iterations 5000`。
+
+详细安装、恢复训练与评估见 [Genesis 训练说明](docs/genesis.md)。
+
+## Windows 本机 MuJoCo 安装（可选，Ubuntu 跳过）
 
 在项目根目录运行 PowerShell：
 
