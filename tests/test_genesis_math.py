@@ -4,8 +4,6 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from acp_stairs.torch_geometry import height_field, local, quat_matrix, yaw_matrix
-from acp_stairs.genesis_train import ppo_update
-from acp_stairs.ppo import Agent
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA hardware required"))])
@@ -23,32 +21,6 @@ def test_batched_rotations_scans_and_invalid_contact_mask(device):
     transformed = local(world, base, yaw)
     valid = torch.zeros(2, 9, dtype=torch.bool, device=device)
     assert torch.where(valid[:, :, None], transformed, 0).count_nonzero() == 0
-
-
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA hardware required"))])
-def test_asymmetric_ppo_updates_actor_and_critic(device):
-    cfg = dict(hidden=[16, 8], initial_std=.3, epochs=2, minibatches=2,
-               clip=.2, gamma=.99, gae_lambda=.95, value_coefficient=1.,
-               entropy_coefficient=.006, max_grad_norm=1., target_kl=.02)
-    torch.manual_seed(7)
-    agent = Agent(468, 727, cfg).to(device)
-    optimizer = torch.optim.Adam(agent.parameters(), lr=1e-4)
-    before_actor = [p.detach().clone() for p in agent.actor.parameters()]
-    before_critic = [p.detach().clone() for p in agent.critic.parameters()]
-    rollout = [[] for _ in range(7)]
-    for t in range(4):
-        obs = torch.randn(2, 468, device=device); privileged = torch.randn(2, 727, device=device)
-        with torch.no_grad():
-            dist = agent.distribution(obs); action = dist.sample()
-            value = agent.critic(privileged).squeeze(-1)
-            lp = dist.log_prob(action).sum(-1)
-        for bucket, item in zip(rollout, (obs, privileged, action, lp, value,
-                torch.tensor([.1, -.2], device=device), torch.tensor([t == 3, False], device=device))):
-            bucket.append(item)
-    metrics = ppo_update(agent, optimizer, rollout, torch.zeros(2, device=device), cfg)
-    assert all(np.isfinite(v) for v in metrics.values())
-    assert any(not torch.equal(a, b) for a, b in zip(before_actor, agent.actor.parameters()))
-    assert any(not torch.equal(a, b) for a, b in zip(before_critic, agent.critic.parameters()))
 
 
 def test_training_cli_defaults_to_cuda_without_device_argument(monkeypatch):

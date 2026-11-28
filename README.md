@@ -1,6 +1,6 @@
 # ACP 爬楼梯实验
 
-使用 Genesis 和 PPO 训练 ACP Stage 1，用 MuJoCo 查看参考动作。这是独立实验实现，当前尚未训练出稳定上楼策略。
+使用 Genesis 和 RSL-RL 6.0.0 的 PPO 训练 ACP Stage 1，用 MuJoCo 查看参考动作。这是独立实验实现，当前尚未训练出稳定上楼策略。
 
 ## 安装
 
@@ -30,7 +30,7 @@ python prepare.py
 python train.py
 ```
 
-默认 4096 个并行环境、5000 次更新。首次可先跑小规模检查：
+默认 4096 个并行环境、5000 次更新，每 50 次更新打印一次。旧自写 PPO 模型不兼容，请重新训练。首次可先跑小规模检查：
 
 ```bash
 python train.py --num-envs 64 --iterations 10

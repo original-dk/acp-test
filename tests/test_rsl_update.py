@@ -1,0 +1,85 @@
+from copy import deepcopy
+
+import pytest
+import torch
+
+from acp_stairs.rsl_update import RslPPOUpdater
+
+
+def config():
+    return dict(hidden=[16, 8], initial_std=.3, rollout_steps=4, epochs=2, minibatches=2,
+                clip=.2, gamma=.99, gae_lambda=.95, value_coefficient=1., entropy_coefficient=.006,
+                max_grad_norm=1., target_kl=.02, learning_rate=1e-5)
+
+
+def collect(updater, device):
+    values, rewards, dones = [], [], []
+    for t in range(4):
+        state = (torch.randn(2, 468, device=device), torch.randn(2, 727, device=device))
+        with torch.no_grad():
+            action = updater.act(state)
+            values.append(updater.algorithm.transition.values.squeeze(-1).clone())
+            assert action.shape == (2, 23)
+        following = (torch.randn(2, 468, device=device), torch.randn(2, 727, device=device))
+        reward = torch.tensor([.1, -.2], device=device)
+        done = torch.tensor([t in (1, 3), False], device=device)
+        updater.process_step(following, reward, done)
+        rewards.append(reward); dones.append(done)
+    expected = torch.zeros(4, 2, device=device)
+    with torch.no_grad():
+        last = updater.algorithm.critic(updater.observations(following)).squeeze(-1)
+        gae = torch.zeros(2, device=device)
+        for t in reversed(range(4)):
+            nv = last if t == 3 else values[t+1]
+            mask = (~dones[t]).float()
+            gae = rewards[t]+.99*mask*nv-values[t]+.99*.95*mask*gae
+            expected[t] = gae+values[t]
+    return following, expected
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA hardware required"))])
+def test_official_rsl_gae_asymmetric_observations_update_and_checkpoint(device):
+    torch.manual_seed(17)
+    updater = RslPPOUpdater(config(), 2, device)
+    before = deepcopy(updater.algorithm.save())
+    state = (torch.randn(2, 468, device=device), torch.randn(2, 727, device=device))
+    with torch.no_grad():
+        actor = updater.deterministic_action(state)
+        torch.testing.assert_close(actor, updater.deterministic_action((state[0], state[1]*100)))
+    final, expected = collect(updater, device)
+    metrics = updater.update(final)
+    torch.testing.assert_close(updater.algorithm.storage.returns.squeeze(-1), expected)
+    assert metrics["optimizer_steps"] > 0 and metrics["kl"] <= .04
+    saved = updater.algorithm.save()
+    for key in ("actor_state_dict", "critic_state_dict"):
+        assert any(not torch.equal(before[key][k], v) for k,v in saved[key].items())
+    restored = RslPPOUpdater(config(), 2, device)
+    restored.algorithm.load(saved, load_cfg=None, strict=True)
+    torch.testing.assert_close(restored.deterministic_action(final), updater.deterministic_action(final))
+
+
+def test_rsl_kl_guard_restores_native_weights_and_optimizer():
+    torch.manual_seed(19)
+    cfg = dict(config(), epochs=2)
+    updater = RslPPOUpdater(cfg, 2, "cpu")
+    warm_final, _ = collect(updater, "cpu")
+    assert updater.update(warm_final)["optimizer_steps"] > 0
+    assert updater.algorithm.optimizer.state
+    updater.algorithm.learning_rate = 1.
+    for group in updater.algorithm.optimizer.param_groups: group["lr"] = 1.
+    before = deepcopy(updater.algorithm.save())
+    final, _ = collect(updater, "cpu")
+    metrics = updater.update(final)
+    assert metrics["kl_early_stop"] and metrics["max_attempted_kl"] > .04
+    assert metrics["kl"] == 0 and metrics["optimizer_steps"] == 0
+    after = updater.algorithm.save()
+    for key in ("actor_state_dict", "critic_state_dict"):
+        for name, value in before[key].items():
+            torch.testing.assert_close(after[key][name], value, rtol=0, atol=0)
+    before_state = before["optimizer_state_dict"]["state"]
+    after_state = after["optimizer_state_dict"]["state"]
+    assert before_state.keys() == after_state.keys()
+    for key, state in before_state.items():
+        for name, value in state.items():
+            torch.testing.assert_close(after_state[key][name], value, rtol=0, atol=0)
+    assert updater.algorithm.learning_rate == pytest.approx(1/1.5)

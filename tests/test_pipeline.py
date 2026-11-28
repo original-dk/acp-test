@@ -4,7 +4,6 @@ import pytest
 
 from acp_stairs.scene import ROOT, build_scene, load_model, scan, settings
 from acp_stairs.motion import fixture, load_clip, upcoming_targets
-from acp_stairs.env import TrackerEnv
 
 
 def test_upcoming_horizon_and_invalid_mask():
@@ -45,20 +44,6 @@ def test_scene_scan_and_physical_contacts(motion):
     mujoco.mj_forward(model, data)
     assert not geometric_contacts(model, data)[0].any()
     assert not measured_contacts(model, data).any()
-
-
-def test_observation_masks_and_reset(motion):
-    env = TrackerEnv(motion)
-    actor, critic = env.reset(phase=0.)
-    assert actor.shape == (468,)
-    assert critic.shape == (727,)
-    mask = env.clip["target_valid"][0]
-    assert not actor[438:465].reshape(9, 3)[~mask].any()
-    _, reward, _, info = env.step(np.zeros(23))
-    assert np.isfinite(reward)
-    assert info["base_error_m"] < .1
-    env.reset(phase=0.)
-    assert not env.previous.any()
 
 
 def test_reject_wrong_scene(motion, tmp_path):

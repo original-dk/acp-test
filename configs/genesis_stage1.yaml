@@ -12,10 +12,12 @@ gamma: 0.99
 gae_lambda: 0.95
 learning_rate: 0.0001
 target_kl: 0.02
+kl_stop_multiplier: 2.0 # rollback a whole RSL update when mean rollout-policy KL exceeds 0.04
 entropy_coefficient: 0.006
 hidden: [512, 256, 128]
 initial_std: 0.3 # implementation choice
 checkpoint_interval: 25
+log_interval: 50
 device: cuda:0
 readable_mimic_root: ../readable-mimic
 num_threads: 2

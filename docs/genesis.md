@@ -1,6 +1,6 @@
 # Genesis ACP Stage 1
 
-本实现选择 **论文奖励 + PPO**，使用 Genesis 作为并行物理后端。没有把完整参考关节轨迹暴露给 Actor；也没有将 readable-mimic 原来的 full-motion Actor 直接称为 ACP。`readable-mimic` 仅被只读引用：其 G1 源码常量提供 PD、armature、限矩、速度限制和默认姿态，模型与网格直接使用它的 `data/g1_description`，不复制该项目的 `data`。
+本实现选择 **论文奖励 + RSL-RL 6.0.0 PPO**，使用 Genesis 作为并行物理后端。没有把完整参考关节轨迹暴露给 Actor；也没有将 readable-mimic 原来的 full-motion Actor 直接称为 ACP。`readable-mimic` 仅被只读引用：其 G1 源码常量提供 PD、armature、限矩、速度限制和默认姿态，模型与网格直接使用它的 `data/g1_description`，不复制该项目的 `data`。
 
 ## 已实现的训练接口
 
@@ -18,11 +18,13 @@
 
 当前日志中 `reward_*` 都是包含控制步长 0.02 的每步加权贡献，其和等于 `mean_reward`；`tracking_reward + penalty_reward` 同样等于总奖励。旧版日志的分项未乘 0.02，不能与新日志分项直接比较，奖励公式和权重没有因此改变。
 
+PPO 的原生网络、采样、GAE、rollout storage、minibatch 更新、梯度裁剪与 minibatch 内学习率调整统一由 RSL-RL 6.0.0 实现。训练器只负责 Genesis 交互、课程、日志和保存，不再保留自写 PPO。外层每轮更新后检查相对于 rollout 策略的整批平均 KL；超过 `target_kl * kl_stop_multiplier`（默认 0.04）时回滚整轮 RSL 模型和优化器状态并降低学习率。`kl` 为最终保留策略的 KL，`max_attempted_kl` 为本轮尝试的 KL，`kl_early_stop` 标识是否回滚，`accepted_epochs` 为 0 或配置的 epochs。此保护会增加前向与备份开销，不能保证必然收敛。
+
 终止日志包含位置、旋转、高度和数值异常失败比例（原因可能重叠）、episode 长度、当前阶段有效 episode 数、课程覆盖率和课程成功率。`remaining_clip_success` 只统计从当前阶段初始化的 episode；没有有效结束样本时为空，不表示失败率 100%。
 
 已修复两个问题：旧课程只查看结束批次最后 20 个环境，可能在一次 rollout 内连续跳过多个阶段；reset 将上一动作设为零，与实际参考姿态控制目标不一致。现在上一动作按实际目标位置反算，动作变化惩罚和本体历史保持一致。
 
-使用旧 checkpoint 恢复时会保留网络与优化器，但将不可信的旧 CSI phase 重置为配置的 initial_phase，并在控制台说明。新 checkpoint 标记 training_semantics_version=2；不会改写旧 checkpoint。课程窗口在恢复后重新收集。
+checkpoint 使用 RSL-RL 原生 actor/critic/optimizer 状态，外加课程、随机数和数据来源信息，标记 training_semantics_version=3。仅支持新训练的 checkpoint；旧自写 PPO 模型不做兼容或转换，请从头训练。
 
 ## Ubuntu 安装
 

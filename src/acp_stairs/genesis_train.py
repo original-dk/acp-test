@@ -9,65 +9,23 @@ import time
 
 import numpy as np
 import torch
-from torch.distributions import Normal
 import yaml
 
 from .genesis_data import prepare
 from .genesis_env import GenesisTracker
-from .ppo import Agent
 from .scene import ROOT
 
 
-def ppo_update(agent, optimizer, rollout, last_value, config):
-    obs, privileged, action, oldlp, value, reward, done = [torch.stack(x) for x in rollout]
-    advantage = torch.zeros_like(reward); gae = torch.zeros_like(last_value)
-    for t in reversed(range(len(reward))):
-        following = last_value if t == len(reward)-1 else value[t+1]
-        mask = 1-done[t].float()
-        delta = reward[t]+config["gamma"]*mask*following-value[t]
-        gae = delta+config["gamma"]*config["gae_lambda"]*mask*gae
-        advantage[t] = gae
-    returns = (advantage+value).flatten()
-    adv = advantage.flatten(); adv = (adv-adv.mean())/adv.std(unbiased=False).clamp_min(1e-8)
-    obs = obs.flatten(0, 1); privileged = privileged.flatten(0, 1)
-    action = action.flatten(0, 1); oldlp = oldlp.flatten(); value = value.flatten()
-    with torch.no_grad():
-        olddist = agent.distribution(obs)
-        oldmean, oldstd = olddist.loc.clone(), olddist.scale.clone()
-    losses = []
-    for _ in range(config["epochs"]):
-        for ids in torch.randperm(len(adv), device=adv.device).tensor_split(min(config["minibatches"], len(adv))):
-            dist = agent.distribution(obs[ids])
-            ratio = (dist.log_prob(action[ids]).sum(-1)-oldlp[ids]).exp()
-            policy = -torch.minimum(ratio*adv[ids], ratio.clamp(1-config["clip"], 1+config["clip"])*adv[ids]).mean()
-            predicted = agent.critic(privileged[ids]).squeeze(-1)
-            clipped = value[ids]+(predicted-value[ids]).clamp(-config["clip"], config["clip"])
-            vloss = torch.maximum((predicted-returns[ids]).square(), (clipped-returns[ids]).square()).mean()
-            entropy = dist.entropy().sum(-1).mean()
-            loss = policy+config["value_coefficient"]*vloss-config["entropy_coefficient"]*entropy
-            if not torch.isfinite(loss): raise FloatingPointError("Nonfinite PPO loss")
-            optimizer.zero_grad(); loss.backward()
-            grad = torch.nn.utils.clip_grad_norm_(agent.parameters(), config["max_grad_norm"])
-            if not torch.isfinite(grad): raise FloatingPointError("Nonfinite PPO gradient")
-            optimizer.step()
-            losses.append([policy.item(), vloss.item(), entropy.item()])
-    with torch.no_grad():
-        kl = torch.distributions.kl_divergence(Normal(oldmean, oldstd), agent.distribution(obs)).sum(-1).mean().item()
-    lr = optimizer.param_groups[0]["lr"]
-    if kl > config["target_kl"]*2: lr = max(1e-6, lr/1.5)
-    elif 0 < kl < config["target_kl"]/2: lr = min(1e-3, lr*1.5)
-    for group in optimizer.param_groups: group["lr"] = lr
-    means = np.mean(losses, axis=0)
-    return dict(policy_loss=float(means[0]), value_loss=float(means[1]), entropy=float(means[2]), kl=kl, learning_rate=lr)
-
-
 def train(config, reference, resume=None):
+    log_interval = config.get("log_interval", 50)
+    if not isinstance(log_interval, int) or log_interval < 1:
+        raise ValueError("log_interval must be a positive integer")
     for key in ("num_envs", "iterations", "rollout_steps", "epochs", "minibatches"):
         if config[key] < 1: raise ValueError(f"{key} must be positive")
     random.seed(config["seed"]); np.random.seed(config["seed"]); torch.manual_seed(config["seed"])
     env = GenesisTracker(config, reference)
-    agent = Agent(env.actor_dim, env.critic_dim, config).to(env.device)
-    optimizer = torch.optim.Adam(agent.parameters(), lr=config["learning_rate"])
+    from .rsl_update import RslPPOUpdater
+    updater = RslPPOUpdater(config, env.num_envs, env.device)
     iteration = 0; steps = 0
     if resume:
         saved = torch.load(resume, map_location=env.device, weights_only=False)
@@ -76,13 +34,11 @@ def train(config, reference, resume=None):
             for key in ("source_sha256", "asset_sha256", "stairs", "active_indices", "zoffset_m"):
                 if saved["reference_metadata"][key] != env.meta[key]:
                     raise ValueError(f"Resume reference mismatch: {key}")
-        agent.load_state_dict(saved["agent"]); optimizer.load_state_dict(saved["optimizer"])
+        if saved.get("training_semantics_version") != 3 or "rsl_rl" not in saved:
+            raise ValueError("This checkpoint uses the retired PPO implementation. Start a new training run.")
+        updater.algorithm.load(saved["rsl_rl"], load_cfg=None, strict=True)
         iteration = saved["iteration"]; steps = saved["steps"]
-        if saved.get("training_semantics_version", 1) >= 2:
-            env.phase = saved["curriculum_phase"]
-        else:
-            env.phase = config["initial_phase"]
-            print("Legacy checkpoint: retained networks/optimizer, reset unverified CSI phase to initial_phase.", flush=True)
+        env.phase = saved["curriculum_phase"]
         torch.set_rng_state(saved["torch_rng"].cpu())
         random.setstate(saved["python_rng"]); np.random.set_state(saved["numpy_rng"])
         if env.device.type == "cuda" and saved.get("cuda_rng") is not None:
@@ -94,8 +50,10 @@ def train(config, reference, resume=None):
     manifest = dict(config=config, reference=str(Path(reference).resolve()), reference_metadata=env.meta,
                     genesis=env.gs.__version__, torch=torch.__version__, cuda=torch.version.cuda,
                     device=str(env.device), resume=str(resume) if resume else None,
-                    algorithm="asymmetric PPO, ACP Stage 1",
-                    training_semantics_version=2,
+                    algorithm="ACP Stage 1 PPO (RSL-RL 6.0.0)",
+                    ppo_backend="rsl_rl",
+                    rsl_rl_version="6.0.0",
+                    training_semantics_version=3,
                     reward_log_units="weighted contribution per control step, including dt=0.02",
                     deviations=["Genesis instead of Isaac Lab", "readable-mimic PD and armature",
                                 "six wrists held at zero by PD, 23 policy actions",
@@ -106,10 +64,10 @@ def train(config, reference, resume=None):
     (run / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     (ROOT / "output/latest_genesis_run.txt").write_text(str(run), encoding="utf-8")
     def save(i):
-        payload = dict(agent=agent.state_dict(), optimizer=optimizer.state_dict(), config=config,
+        payload = dict(rsl_rl=updater.algorithm.save(), config=config,
                        reference_metadata=env.meta, reference=str(Path(reference).resolve()),
                        iteration=i, steps=steps, curriculum_phase=env.phase,
-                       training_semantics_version=2,
+                       training_semantics_version=3,
                        torch_rng=torch.get_rng_state(), python_rng=random.getstate(), numpy_rng=np.random.get_state(),
                        cuda_rng=torch.cuda.get_rng_state_all() if env.device.type == "cuda" else None)
         temporary = run / "checkpoint.tmp"
@@ -123,7 +81,7 @@ def train(config, reference, resume=None):
             # iterations is the final iteration target when resuming.
             for i in range(iteration+1, config["iterations"]+1):
                 start = time.perf_counter()
-                rollout = [[] for _ in range(7)]
+                rewards = []
                 success, current_success, episode_returns, errors, frame_progress = [], [], [], [], []
                 episode_steps, start_frames = [], []
                 failures = {k: [] for k in ("position_failure", "rotation_failure", "height_failure", "numerical_failure")}
@@ -131,14 +89,12 @@ def train(config, reference, resume=None):
                 term_totals = {}
                 for _ in range(config["rollout_steps"]):
                     with torch.no_grad():
-                        dist = agent.distribution(state[0]); action = dist.sample()
-                        value = agent.critic(state[1]).squeeze(-1)
-                        lp = dist.log_prob(action).sum(-1)
+                        action = updater.act(state)
                     following, reward, done, info = env.step(action)
                     if not torch.isfinite(following[0]).all() or not torch.isfinite(reward).all():
                         raise FloatingPointError("Nonfinite Genesis rollout")
-                    for bucket, item in zip(rollout, (*state, action, lp, value, reward, done)):
-                        bucket.append(item.detach())
+                    updater.process_step(following, reward, done)
+                    rewards.append(reward.detach())
                     state = following
                     success.extend(info["success"].tolist()); episode_returns.extend(info["episode_return"].tolist())
                     current_success.extend(info["success"][info["current_phase_episode"]].tolist())
@@ -148,11 +104,10 @@ def train(config, reference, resume=None):
                     errors.append(info["base_error_m"].mean().item())
                     for key, values in info["reward_terms"].items():
                         term_totals[key] = term_totals.get(key, 0.)+.02*values.mean().item()/config["rollout_steps"]
-                with torch.no_grad(): last = agent.critic(state[1]).squeeze(-1)
-                losses = ppo_update(agent, optimizer, rollout, last, config)
+                losses = updater.update(state)
                 curriculum_report = env.advance_curriculum()
                 steps += config["rollout_steps"]*env.num_envs
-                row = dict(iteration=i, steps=steps, mean_reward=torch.stack(rollout[5]).mean().item(),
+                row = dict(iteration=i, steps=steps, mean_reward=torch.stack(rewards).mean().item(),
                            episodes=len(success), current_phase_episodes=len(current_success),
                            remaining_clip_success=float(np.mean(current_success)) if current_success else "",
                            all_episode_success=float(np.mean(success)) if success else "",
@@ -170,7 +125,8 @@ def train(config, reference, resume=None):
                 if writer is None:
                     writer = csv.DictWriter(file, fieldnames=list(row)); writer.writeheader()
                 writer.writerow(row); file.flush()
-                print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "seconds", "kl")}), flush=True)
+                if i % log_interval == 0 or i == config["iterations"]:
+                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs")}), flush=True)
                 iteration = i
                 if i == 1 or i % config["checkpoint_interval"] == 0: save(i)
             save(iteration)
@@ -188,13 +144,18 @@ def evaluate(config, reference, checkpoint, video=None):
     env = GenesisTracker(config, reference, render=bool(video))
     for key in ("source_sha256", "asset_sha256", "stairs", "active_indices", "zoffset_m"):
         if saved["reference_metadata"][key] != env.meta[key]: raise ValueError(f"Evaluation mismatch: {key}")
-    agent = Agent(468, 727, saved["config"]).to(env.device)
-    agent.load_state_dict(saved["agent"]); agent.eval()
+    if saved.get("training_semantics_version") != 3 or "rsl_rl" not in saved:
+        env.close()
+        raise ValueError("Evaluation requires a new RSL-RL checkpoint; old PPO checkpoints are not supported.")
+    from .rsl_update import RslPPOUpdater
+    updater = RslPPOUpdater(saved["config"], 1, env.device)
+    updater.algorithm.load(saved["rsl_rl"], load_cfg=None, strict=True)
+    updater.algorithm.eval_mode()
     env.reset(env.all_indices, phase=0.)
     frames = []; errors = []; total = 0.
     try:
         for t in range(len(env.ref["qpos"])-1):
-            with torch.no_grad(): action = agent.actor(env.observations()[0])
+            with torch.no_grad(): action = updater.deterministic_action(env.observations())
             _, reward, done, info = env.step(action, autoreset=False)
             total += reward.item(); errors.append(info["base_error_m"].item())
             if video and t % 2 == 0:
