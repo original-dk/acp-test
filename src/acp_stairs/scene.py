@@ -12,13 +12,16 @@ def settings():
     return yaml.safe_load((ROOT / "configs/scene.yaml").read_text(encoding="utf-8"))
 
 
-def build_scene():
-    source = ROOT / "third_party/mujoco_menagerie/unitree_g1/g1.xml"
+def build_scene(source_path=None):
+    source = Path(source_path).resolve() if source_path else ROOT / "third_party/mujoco_menagerie/unitree_g1/g1.xml"
     if not source.exists():
-        raise FileNotFoundError("G1 model missing. Run scripts/setup.ps1 first.")
+        raise FileNotFoundError(f"G1 model missing: {source}. Configure asset_path in configs/genesis_stage1.yaml.")
     tree = ET.parse(source)
     root = tree.getroot()
-    root.find("compiler").set("meshdir", (source.parent / "assets").as_posix())
+    compiler = root.find("compiler")
+    compiler.set("meshdir", (source.parent / compiler.get("meshdir", ".")).resolve().as_posix())
+    if root.find("option") is None:
+        ET.SubElement(root, "option", integrator="implicitfast")
     root.find("option").set("timestep", str(settings()["timestep"]))
     # Keep the physical 29-DOF model; constrain six wrist joints to zero.
     equality = ET.SubElement(root, "equality")
@@ -26,7 +29,14 @@ def build_scene():
               if j.get("name") and "wrist" in j.get("name")]
     for name in wrists:
         ET.SubElement(equality, "joint", joint1=name, polycoef="0 0 0 0 0")
-    for actuator in list(root.find("actuator")):
+    actuators = root.find("actuator")
+    if actuators is None:
+        actuators = ET.SubElement(root, "actuator")
+        for joint in root.findall(".//joint"):
+            if joint.get("name") and joint.get("name") not in wrists:
+                limits = joint.get("actuatorfrcrange", "-50 50")
+                ET.SubElement(actuators, "position", name=joint.get("name"), joint=joint.get("name"), forcerange=limits)
+    for actuator in list(actuators):
         if actuator.get("joint") in wrists:
             root.find("actuator").remove(actuator)
         else:
@@ -36,8 +46,12 @@ def build_scene():
             actuator.set("kp", str(kp))
             actuator.set("kv", str(2.0 if kp == 80 else 1.0))
             actuator.attrib.pop("inheritrange", None)
-    root.remove(root.find("keyframe"))
+    if root.find("keyframe") is not None:
+        root.remove(root.find("keyframe"))
     world = root.find("worldbody")
+    for geom in world.iter("geom"):
+        visual = geom.get("class") == "visual" or geom.get("contype") == "0"
+        geom.set("group", "2" if visual else "3")
     ET.SubElement(world, "light", pos="0 -2 5", dir="0 0 -1", directional="true")
     ET.SubElement(world, "geom", name="floor", type="plane", size="20 20 0.1",
                   rgba="0.3 0.35 0.4 1", friction="0.8 0.005 0.0001", group="0")

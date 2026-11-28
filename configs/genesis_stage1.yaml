@@ -1,7 +1,7 @@
-# ACP Table S6 Stage 1. Local environment count is reduced for CPU execution.
+# ACP Table S6 Stage 1. Single-GPU experiment defaults.
 seed: 42
-num_envs: 8
-iterations: 100
+num_envs: 4096
+iterations: 5000
 rollout_steps: 24
 epochs: 5
 minibatches: 8
@@ -16,10 +16,10 @@ entropy_coefficient: 0.006
 hidden: [512, 256, 128]
 initial_std: 0.3 # implementation choice
 checkpoint_interval: 25
-device: cpu
-readable_mimic_root: D:/pycharm_project/readable-mimic
+device: cuda:0
+readable_mimic_root: ../readable-mimic
 num_threads: 2
-asset_path: D:/pycharm_project/readable-mimic/data/g1_description/g1_29dof.xml
+asset_path: ../readable-mimic/data/g1_description/g1_29dof.xml
 motion_path: data/raw/CMU__83__83_35_stageii.csv
 source_fps: 30
 motion_yaw: 180

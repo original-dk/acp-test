@@ -10,10 +10,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
-    files = [ROOT / n for n in ("pyproject.toml", "uv.lock", ".python-version", "README.md")]
-    for folder in ("src", "configs", "runtimes/genesis", "tests", "scripts", "docs"):
+    files = [ROOT / n for n in ("pyproject.toml", "uv.lock", ".python-version", "README.md", "prepare.py", "train.py", "evaluate.py", "play.py")]
+    for folder in ("src", "configs", "tests", "scripts", "docs"):
         files += [p for p in (ROOT / folder).rglob("*")
-                  if p.is_file() and p.suffix in (".py", ".ps1", ".sh", ".yaml", ".toml", ".lock", ".md")
+                  if p.is_file() and p.suffix in (".py", ".yaml", ".toml", ".lock", ".md")
                   and not any(part in (".venv", "__pycache__") for part in p.parts)]
     files += [ROOT / "data/raw/CMU__83__83_35_stageii.csv"]
     if args.checkpoint:

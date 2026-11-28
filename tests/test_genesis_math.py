@@ -49,3 +49,19 @@ def test_asymmetric_ppo_updates_actor_and_critic(device):
     assert all(np.isfinite(v) for v in metrics.values())
     assert any(not torch.equal(a, b) for a, b in zip(before_actor, agent.actor.parameters()))
     assert any(not torch.equal(a, b) for a, b in zip(before_critic, agent.critic.parameters()))
+
+
+def test_training_cli_defaults_to_cuda_without_device_argument(monkeypatch):
+    from pathlib import Path
+    from acp_stairs import genesis_train
+    captured = {}
+    monkeypatch.setattr("sys.argv", ["train.py", "--num-envs", "1", "--iterations", "1"])
+    monkeypatch.setattr(genesis_train, "prepare", lambda *args: None)
+    def fake_train(config, reference, resume):
+        captured.update(config)
+    monkeypatch.setattr(genesis_train, "train", fake_train)
+    genesis_train.main()
+    assert captured["device"] == "cuda:0"
+    assert captured["num_envs"] == captured["iterations"] == 1
+    assert Path(captured["readable_mimic_root"]).is_absolute()
+    assert Path(captured["asset_path"]).is_absolute()

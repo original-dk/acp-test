@@ -185,7 +185,7 @@ def evaluate(config, reference, checkpoint, video=None):
                       reference_sha256=env.meta["source_sha256"], training_iteration=saved["iteration"])
         Path(checkpoint).with_name("evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         if video:
-            # Genesis can invalidate inherited Windows handles used by ffmpeg subprocesses.
+            # Use in-process encoding to avoid inherited ffmpeg subprocess handle issues.
             # Reuse the source project's in-process PyAV encoder instead.
             from readable_mimic.render_genesis import GenesisVideoWriter
             Path(video).parent.mkdir(parents=True, exist_ok=True)
@@ -197,27 +197,33 @@ def evaluate(config, reference, checkpoint, video=None):
         env.close()
 
 
-def main():
+def main(command="train"):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "train", "evaluate"])
     parser.add_argument("--config", default=str(ROOT / "configs/genesis_stage1.yaml"))
     parser.add_argument("--reference", default=str(ROOT / "data/processed/genesis_stairs.npz"))
-    parser.add_argument("--device"); parser.add_argument("--num-envs", type=int); parser.add_argument("--iterations", type=int)
-    parser.add_argument("--readable-mimic-root"); parser.add_argument("--motion")
-    parser.add_argument("--resume"); parser.add_argument("--checkpoint"); parser.add_argument("--video")
+    if command == "train":
+        parser.add_argument("--num-envs", type=int)
+        parser.add_argument("--iterations", type=int)
+        parser.add_argument("--resume")
+    elif command == "prepare":
+        parser.add_argument("--motion")
+    elif command == "evaluate":
+        parser.add_argument("--checkpoint", required=True)
+        parser.add_argument("--video")
+    else:
+        raise ValueError(f"Unknown operation: {command}")
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    for key in ("device", "num_envs", "iterations", "readable_mimic_root"):
-        if getattr(args, key) is not None: config[key] = getattr(args, key)
-    if args.readable_mimic_root:
-        config["asset_path"] = str(Path(args.readable_mimic_root).resolve() / "data/g1_description/g1_29dof.xml")
-    if args.motion: config["motion_path"] = args.motion
-    if args.command == "prepare": prepare(config, args.reference)
-    elif args.command == "train":
+    for key in ("num_envs", "iterations"):
+        if getattr(args, key, None) is not None: config[key] = getattr(args, key)
+    config["readable_mimic_root"] = str((ROOT / config["readable_mimic_root"]).resolve())
+    config["asset_path"] = str((ROOT / config["asset_path"]).resolve())
+    if getattr(args, "motion", None): config["motion_path"] = args.motion
+    if command == "prepare": prepare(config, args.reference)
+    elif command == "train":
         if not Path(args.reference).exists(): prepare(config, args.reference)
         train(config, args.reference, args.resume)
     else:
-        if not args.checkpoint: parser.error("evaluate requires --checkpoint")
         evaluate(config, args.reference, args.checkpoint, args.video)
 
 

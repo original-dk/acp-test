@@ -1,15 +1,20 @@
 [project]
 name = "acp-stairs"
 version = "0.1.0"
-description = "MuJoCo prototype of ACP Stage-1 contact-conditioned G1 tracking"
+description = "ACP Stage-1 G1 tracking with Genesis PPO and MuJoCo playback"
 requires-python = ">=3.11,<3.13"
-dependencies = ["mujoco>=3.3,<4", "numpy>=2,<3", "scipy>=1.14,<2", "torch>=2.5,<3", "pyyaml>=6,<7", "imageio[ffmpeg]>=2.35,<3"]
+dependencies = ["genesis-world==1.4.5", "mujoco==3.11.0", "pillow==11.3.0", "numpy>=2,<3", "scipy>=1.14,<2", "torch==2.9.0", "pyyaml>=6,<7", "imageio[ffmpeg]>=2.35,<3"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "pymupdf>=1.25"]
-
-[project.scripts]
-acp-stairs = "acp_stairs.cli:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -14,117 +14,90 @@
 - 接触目标在 root yaw frame 内编码，无效部位在坐标转换后清零。在线接触标签用 Genesis 各链接净接触力的世界垂直分量，1 N 阈值并汇总四个子步；自碰撞关闭。
 - checkpoint 保存 Actor、Critic、优化器、更新数、交互步数、CSI phase、随机数状态和数据来源。恢复时重新初始化进行中的 episode，不保证逐步位级重现。
 
-## Ubuntu 服务器：uv 安装与 CUDA 短训
+## Ubuntu 安装
 
-所有命令在本项目根目录执行；Ubuntu 不使用 `setup.ps1` 或现有 Windows 虚拟环境。先确认服务器已安装 uv、NVIDIA 驱动，以及可读取的 readable-mimic 源码和机器人资源：
-
-```bash
-uv --version
-nvidia-smi
-export READABLE_MIMIC_ROOT=/path/to/readable-mimic
-uv python install 3.11
-uv sync --project runtimes/genesis --python 3.11 --locked
-```
-
-直接使用 uv 安装和检查 CUDA，无需运行安装脚本：
+在项目根目录执行：
 
 ```bash
-uv python install 3.11
-uv sync --project runtimes/genesis --python 3.11 --locked
-uv run --project runtimes/genesis python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))'
+uv sync
+source .venv/bin/activate
 ```
 
-安装环境在 `runtimes/genesis/.venv`，后续使用 `uv run --project runtimes/genesis ...`，不用手动激活。Git 不包含动作 CSV，服务器另放入 `data/raw/CMU__83__83_35_stageii.csv`，或使用已包含该 CSV 的上传包。readable-mimic 的数据仍直接引用、不复制。
+依赖和 CUDA PyTorch 源均在根目录 `pyproject.toml` 中配置；Linux 使用 PyTorch 2.9.0 cu128。`uv sync` 会安装 Python 环境及依赖，无需安装脚本，也不用设置额外的项目目录。需要服务器已有可用 NVIDIA 驱动。
 
-## Windows 本机 CPU 验证（可选，Ubuntu 跳过）
+## 配置路径
 
-直接复用已存在的 Genesis Python，不修改它的包或数据：
+默认目录结构：
 
-```powershell
-.\scripts\train_genesis.ps1 -Device cpu -NumEnvs 4 -Iterations 100
+```text
+parent/
+  acp-test/
+  readable-mimic/
+    src/readable_mimic/
+    data/g1_description/
 ```
 
-也可显式运行，所有命令均从 acp-test 根目录执行：
+如果 readable-mimic 放在其他位置，在 `configs/genesis_stage1.yaml` 中修改：
 
-```powershell
-$env:PYTHONPATH = "$PWD/src"
-$pythonGenesis = "D:/pycharm_project/readable-mimic/.venv-genesis/Scripts/python.exe"
-& $pythonGenesis -m acp_stairs.genesis_train prepare
-& $pythonGenesis -u -m acp_stairs.genesis_train train --device cpu --num-envs 4 --iterations 100
+```yaml
+readable_mimic_root: /实际路径/readable-mimic
+asset_path: /实际路径/readable-mimic/data/g1_description/g1_29dof.xml
 ```
 
-配置在 `configs/genesis_stage1.yaml`。`prepare` 将已提供的 30 Hz G1 CSV 重采样到 50 Hz：根平移和关节角插值、四元数 SLERP；旋转 180° 对齐楼梯，仅用一个常量高度偏移将第一帧足底对齐地面。保存参考到 `data/processed/genesis_stairs.npz`，详细检查在 `output/genesis_reference_report.json`。这不是重新 retarget，也没有逐帧修脚或编造参考动作。
+直接引用它的源码常量和模型，不复制其 data。当前动作 CSV 放在 `data/raw/CMU__83__83_35_stageii.csv`；Git 不包含 CSV，上传包已包含该动作。
 
-默认输入是 `data/raw/CMU__83__83_35_stageii.csv`；`--motion` 可换成其他相同格式的 CSV，但必须同时匹配场景几何。离线几何标签由 MuJoCo 计算，真实训练物理、在线接触力来自 Genesis。高度扫描直接查询同一组台阶的精确解析表面，是本实验的理想地形观测，不是 LiDAR 建图。
+## 准备数据与训练
 
-## Linux CUDA 服务器
-
-生成可上传源码包（仅包含本项目和当前单条 CSV，不含外部 data、环境缓存或其他动作数据）：
-
-```powershell
-python scripts/package_server.py
-```
-
-输出 `output/acp-stairs-genesis-server.tar.gz`，服务器解压后进入 `acp-stairs`。可用 `--checkpoint output/genesis_runs/<run>/checkpoint.pt` 一并携带训练状态。服务器仍需提供 readable-mimic 源码及其 G1 模型/网格的现有路径。
-
-上传本项目源码、`configs`、`runtimes/genesis`（含锁文件）和当前 CSV。服务器需要已有 readable-mimic 源码及其机器人文件，可直接指定已有路径；不需要迁移它的其他动作数据。
+激活环境后执行：
 
 ```bash
-cd /path/to/acp-test
-export READABLE_MIMIC_ROOT=/path/to/readable-mimic
-uv run --project runtimes/genesis python -m acp_stairs.genesis_train prepare \
-  --readable-mimic-root "$READABLE_MIMIC_ROOT"
-uv run --project runtimes/genesis python -m acp_stairs.genesis_train train \
-  --device cuda:0 --num-envs 4096 --iterations 5000 \
-  --readable-mimic-root "$READABLE_MIMIC_ROOT"
+python prepare.py
+python train.py
 ```
 
-独立 uv 环境位于 `runtimes/genesis/.venv`，不影响现有 MuJoCo 环境。版本锁定 Genesis 1.4.5、PyTorch 2.9.0、MuJoCo 3.11.0、Pillow 11.3.0；Linux 从 PyTorch cu128 索引安装。需要支持 CUDA 12.8 wheel 的 NVIDIA 驱动和足够显存。脚本先检查 `torch.cuda.is_available()`，显式要求 CUDA 时不会静默退回 CPU。
+默认使用 CUDA、4096 个环境、5000 次更新，均可直接修改配置文件，无需传设备参数。显式要求的 CUDA 不可用时会报错，不会静默改用 CPU。
 
-初次建议先 `--num-envs 64 --iterations 10` 验证服务器环境，再增加并行数；论文 Stage 1 是每 worker 12,000 环境，本实现可用 `--num-envs 12000`，是否容纳应由实际显存决定。目前是单 GPU/单进程，不包含论文的多 worker 分布式更新。
-
-GPU 数学与 PPO 单元测试（会分别执行 CPU 和 CUDA 两组）：
+首次验证可缩小规模：
 
 ```bash
-uv run --project runtimes/genesis --with pytest pytest -q tests/test_genesis_math.py
+python train.py --num-envs 64 --iterations 10
 ```
 
-安装后准备数据和训练：
+`prepare` 将 30 Hz CSV 重采样到 50 Hz，四元数使用 SLERP；轨迹旋转 180 度，并用单一高度偏移对齐第一帧足底。参考保存到 `data/processed/genesis_stairs.npz`，数据检查报告保存在 `output/genesis_reference_report.json`。离线接触为 MuJoCo 几何距离标签，在线物理和接触力来自 Genesis。Actor 的高度扫描是对应楼梯几何的理想表面观测。
+
+## 恢复与评估
+
+恢复训练（iterations 表示最终目标更新数）：
 
 ```bash
-uv sync --project runtimes/genesis --locked
-uv run --project runtimes/genesis python -m acp_stairs.genesis_train prepare \
-  --readable-mimic-root "$READABLE_MIMIC_ROOT"
-uv run --project runtimes/genesis python -u -m acp_stairs.genesis_train train \
-  --device cuda:0 --num-envs 4096 --iterations 5000 \
-  --readable-mimic-root "$READABLE_MIMIC_ROOT"
+python train.py --resume output/genesis_runs/<run>/checkpoint.pt
 ```
 
-恢复训练（`iterations` 表示最终目标更新数，不是额外更新数）：
+评估从完整动作第 0 帧开始：
 
 ```bash
-uv run --project runtimes/genesis python -m acp_stairs.genesis_train train \
-  --device cuda:0 --num-envs 4096 --iterations 5000 \
-  --readable-mimic-root "$READABLE_MIMIC_ROOT" \
-  --resume output/genesis_runs/<run>/checkpoint.pt
-```
-
-换服务器后重新 prepare，再指定新模型路径。恢复检查动作和模型 SHA256、关节索引、台阶配置和对齐高度，绝对路径可以变化。
-
-## 完整动作评估
-
-训练末段成功不等于上楼成功。评估始终从动作第 0 帧开始，使用确定性 Actor 和真实 Genesis 动力学：
-
-```bash
-uv run --project runtimes/genesis python -m acp_stairs.genesis_train evaluate \
-  --device cuda:0 --readable-mimic-root "$READABLE_MIMIC_ROOT" \
+python evaluate.py \
   --checkpoint output/genesis_runs/<run>/checkpoint.pt \
   --video output/genesis_stairs_evaluation.mp4
 ```
 
-视频渲染也由 Genesis 完成。服务器若未配置可用的离屏图形驱动，可先不带 `--video` 做数值评估。报告保存在 checkpoint 同目录的 `evaluation.json`，包含完整轨迹成功标记、结束帧和 base error。
+无需视频时省略 `--video`。视频由 Genesis 渲染，并复用 readable-mimic 的进程内 PyAV 编码器。评估报告保存在 checkpoint 同目录的 `evaluation.json`。
 
-视频编码复用 readable-mimic 的 `GenesisVideoWriter`（进程内 PyAV），避免 Windows 上 Genesis 渲染后继承 ffmpeg 子进程句柄失败。
+测试：
+
+```bash
+pytest -q tests/test_genesis_math.py
+```
+
+有可用 CUDA 时同时运行 CPU 和 GPU 两组测试。论文 Stage 1 每 worker 使用 12000 环境；本实现为单 GPU/单进程，未包含多 worker 分布式更新。
+
+生成服务器包：
+
+```bash
+python scripts/package_server.py
+```
+
+包中包含本项目与当前单条 CSV，不含外部 data 或虚拟环境。可加 `--checkpoint output/genesis_runs/<run>/checkpoint.pt` 携带训练状态。换服务器后重新 prepare，恢复会检查动作、模型、台阶和对齐信息，绝对路径可以变化。
 
 ## 实验差异与验证范围
 
