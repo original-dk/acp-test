@@ -10,9 +10,19 @@
 - 特权 Critic 727 维，包含参考运动学、九部位位置/标记，以及 17×11×3 地形扫描；Actor 不包含这些参考运动学。
 - PPO 采用论文 Table S6 Stage 1 的 24 steps、5 epochs、8 minibatches、clip .2、value coefficient 1、grad norm 1、gamma .99、lambda .95、初始 lr 1e-4、KL target .02、entropy .006；MLP 512/256/128 ELU。
 - Table 3 的 Stage 1 项：根位置/姿态、根速度、关节位置/速度、接触标签、base/world 身体位置、两阶动作变化、扭矩、扭矩饱和、关节软限位、关节速度限位和身体加速度。`metrics.csv` 保存各项均值；总奖励为 `.02*sum(weighted_terms)`。
-- CSI 初始 phase .9，每 20 个成功剩余片段达到 .99 成功比例后前移 .05。20 个样本窗口、失败阈值、PD 参数、策略初始标准差是本实现选择。
+- CSI 初始 phase .9，仅在 PPO 更新结束后判断一次，成功率达到 .99 后前移 .05。统计保留完整结束批次，窗口至少覆盖 num_envs 个 episode，且每个环境都必须完成过当前阶段的 episode。旧阶段仍在运行的 episode 不参与新阶段统计。窗口、失败阈值、PD 参数、策略初始标准差是本实现选择。
 - 接触目标在 root yaw frame 内编码，无效部位在坐标转换后清零。在线接触标签用 Genesis 各链接净接触力的世界垂直分量，1 N 阈值并汇总四个子步；自碰撞关闭。
 - checkpoint 保存 Actor、Critic、优化器、更新数、交互步数、CSI phase、随机数状态和数据来源。恢复时重新初始化进行中的 episode，不保证逐步位级重现。
+
+## 奖励与课程诊断
+
+当前日志中 `reward_*` 都是包含控制步长 0.02 的每步加权贡献，其和等于 `mean_reward`；`tracking_reward + penalty_reward` 同样等于总奖励。旧版日志的分项未乘 0.02，不能与新日志分项直接比较，奖励公式和权重没有因此改变。
+
+终止日志包含位置、旋转、高度和数值异常失败比例（原因可能重叠）、episode 长度、当前阶段有效 episode 数、课程覆盖率和课程成功率。`remaining_clip_success` 只统计从当前阶段初始化的 episode；没有有效结束样本时为空，不表示失败率 100%。
+
+已修复两个问题：旧课程只查看结束批次最后 20 个环境，可能在一次 rollout 内连续跳过多个阶段；reset 将上一动作设为零，与实际参考姿态控制目标不一致。现在上一动作按实际目标位置反算，动作变化惩罚和本体历史保持一致。
+
+使用旧 checkpoint 恢复时会保留网络与优化器，但将不可信的旧 CSI phase 重置为配置的 initial_phase，并在控制台说明。新 checkpoint 标记 training_semantics_version=2；不会改写旧 checkpoint。课程窗口在恢复后重新收集。
 
 ## Ubuntu 安装
 

@@ -77,7 +77,12 @@ def train(config, reference, resume=None):
                 if saved["reference_metadata"][key] != env.meta[key]:
                     raise ValueError(f"Resume reference mismatch: {key}")
         agent.load_state_dict(saved["agent"]); optimizer.load_state_dict(saved["optimizer"])
-        iteration = saved["iteration"]; steps = saved["steps"]; env.phase = saved["curriculum_phase"]
+        iteration = saved["iteration"]; steps = saved["steps"]
+        if saved.get("training_semantics_version", 1) >= 2:
+            env.phase = saved["curriculum_phase"]
+        else:
+            env.phase = config["initial_phase"]
+            print("Legacy checkpoint: retained networks/optimizer, reset unverified CSI phase to initial_phase.", flush=True)
         torch.set_rng_state(saved["torch_rng"].cpu())
         random.setstate(saved["python_rng"]); np.random.set_state(saved["numpy_rng"])
         if env.device.type == "cuda" and saved.get("cuda_rng") is not None:
@@ -90,6 +95,8 @@ def train(config, reference, resume=None):
                     genesis=env.gs.__version__, torch=torch.__version__, cuda=torch.version.cuda,
                     device=str(env.device), resume=str(resume) if resume else None,
                     algorithm="asymmetric PPO, ACP Stage 1",
+                    training_semantics_version=2,
+                    reward_log_units="weighted contribution per control step, including dt=0.02",
                     deviations=["Genesis instead of Isaac Lab", "readable-mimic PD and armature",
                                 "six wrists held at zero by PD, 23 policy actions",
                                 "analytic exact box height scan instead of LiDAR map",
@@ -102,6 +109,7 @@ def train(config, reference, resume=None):
         payload = dict(agent=agent.state_dict(), optimizer=optimizer.state_dict(), config=config,
                        reference_metadata=env.meta, reference=str(Path(reference).resolve()),
                        iteration=i, steps=steps, curriculum_phase=env.phase,
+                       training_semantics_version=2,
                        torch_rng=torch.get_rng_state(), python_rng=random.getstate(), numpy_rng=np.random.get_state(),
                        cuda_rng=torch.cuda.get_rng_state_all() if env.device.type == "cuda" else None)
         temporary = run / "checkpoint.tmp"
@@ -116,7 +124,10 @@ def train(config, reference, resume=None):
             for i in range(iteration+1, config["iterations"]+1):
                 start = time.perf_counter()
                 rollout = [[] for _ in range(7)]
-                success, episode_returns, errors, frame_progress = [], [], [], []
+                success, current_success, episode_returns, errors, frame_progress = [], [], [], [], []
+                episode_steps, start_frames = [], []
+                failures = {k: [] for k in ("position_failure", "rotation_failure", "height_failure", "numerical_failure")}
+                rollout_phase = env.phase
                 term_totals = {}
                 for _ in range(config["rollout_steps"]):
                     with torch.no_grad():
@@ -130,24 +141,36 @@ def train(config, reference, resume=None):
                         bucket.append(item.detach())
                     state = following
                     success.extend(info["success"].tolist()); episode_returns.extend(info["episode_return"].tolist())
+                    current_success.extend(info["success"][info["current_phase_episode"]].tolist())
+                    episode_steps.extend(info["episode_steps"].tolist()); start_frames.extend(info["start_frame"].tolist())
+                    for key in failures: failures[key].extend(info[key].tolist())
                     frame_progress.extend(info["completed_frames"].tolist())
                     errors.append(info["base_error_m"].mean().item())
                     for key, values in info["reward_terms"].items():
-                        term_totals[key] = term_totals.get(key, 0.)+values.mean().item()/config["rollout_steps"]
+                        term_totals[key] = term_totals.get(key, 0.)+.02*values.mean().item()/config["rollout_steps"]
                 with torch.no_grad(): last = agent.critic(state[1]).squeeze(-1)
                 losses = ppo_update(agent, optimizer, rollout, last, config)
+                curriculum_report = env.advance_curriculum()
                 steps += config["rollout_steps"]*env.num_envs
                 row = dict(iteration=i, steps=steps, mean_reward=torch.stack(rollout[5]).mean().item(),
-                           episodes=len(success), remaining_clip_success=float(np.mean(success)) if success else "",
+                           episodes=len(success), current_phase_episodes=len(current_success),
+                           remaining_clip_success=float(np.mean(current_success)) if current_success else "",
+                           all_episode_success=float(np.mean(success)) if success else "",
                            episode_return=float(np.mean(episode_returns)) if episode_returns else "",
                            mean_terminal_frame=float(np.mean(frame_progress)) if frame_progress else "",
-                           base_error_m=float(np.mean(errors)), curriculum_phase=env.phase,
+                           mean_episode_steps=float(np.mean(episode_steps)) if episode_steps else "",
+                           mean_start_frame=float(np.mean(start_frames)) if start_frames else "",
+                           **{k+"_rate": float(np.mean(v)) if v else "" for k, v in failures.items()},
+                           base_error_m=float(np.mean(errors)), rollout_phase=rollout_phase, curriculum_phase=env.phase,
+                           **curriculum_report,
+                           tracking_reward=sum(v for k, v in term_totals.items() if k.startswith(("base_", "joint_pos", "joint_vel", "contact_label", "contact_base", "contact_global"))),
+                           penalty_reward=sum(v for k, v in term_totals.items() if not k.startswith(("base_", "joint_pos", "joint_vel", "contact_label", "contact_base", "contact_global"))),
                            seconds=time.perf_counter()-start, total_seconds=time.perf_counter()-clock,
                            **losses, **{f"reward_{k}": v for k, v in term_totals.items()})
                 if writer is None:
                     writer = csv.DictWriter(file, fieldnames=list(row)); writer.writeheader()
                 writer.writerow(row); file.flush()
-                print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "remaining_clip_success", "curriculum_phase", "base_error_m", "seconds", "kl")}), flush=True)
+                print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "seconds", "kl")}), flush=True)
                 iteration = i
                 if i == 1 or i % config["checkpoint_interval"] == 0: save(i)
             save(iteration)

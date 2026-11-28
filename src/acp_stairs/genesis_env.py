@@ -1,5 +1,4 @@
 """Batched Genesis ACP Stage-1 environment: reference-free Actor observations."""
-from collections import deque
 import json
 from pathlib import Path
 import sys
@@ -9,6 +8,7 @@ import numpy as np
 import torch
 
 from .genesis_data import digest
+from .curriculum import PhaseCurriculum
 from .scene import ROOT, settings
 from .torch_geometry import height_field, local, quat_matrix, yaw_matrix
 
@@ -122,8 +122,11 @@ class GenesisTracker:
         self.last_body_velocity = self.last_body.clone()
         self.age = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         self.lookahead = torch.zeros_like(self.index)
-        self.phase = config["initial_phase"]
-        self.recent_success = deque(maxlen=config["curriculum_success_window"])
+        self.curriculum = PhaseCurriculum(config["initial_phase"],
+                                         max(self.num_envs, config["curriculum_success_window"]))
+        self.episode_generation = torch.zeros_like(self.index)
+        self.start_index = torch.zeros_like(self.index)
+        self.curriculum_seen = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.episode_return = torch.zeros(self.num_envs, device=self.device)
         self.reset(self.all_indices)
         fk_error = (self.robot.get_links_pos(self.body_indices)-self.ref["body_positions"][self.index]).abs().max().item()
@@ -134,6 +137,29 @@ class GenesisTracker:
     def tensor(self, x):
         return torch.as_tensor(x, dtype=torch.float32, device=self.device)
 
+    @property
+    def phase(self):
+        return self.curriculum.phase
+
+    @phase.setter
+    def phase(self, value):
+        self.curriculum.set_phase(value)
+        self.curriculum_seen.zero_()
+
+    def advance_curriculum(self):
+        report = dict(curriculum_success_rate=self.curriculum.success_rate,
+                      curriculum_episodes=self.curriculum.episodes,
+                      curriculum_coverage=self.curriculum_seen.float().mean().item())
+        promoted = self.curriculum.advance(bool(self.curriculum_seen.all().item()))
+        if promoted: self.curriculum_seen.zero_()
+        return dict(report, curriculum_promoted=promoted)
+
+    def record_completed(self, ids, successes):
+        eligible = self.episode_generation[ids] == self.curriculum.generation
+        self.curriculum_seen[ids[eligible]] = True
+        self.curriculum.observe(int(successes[eligible].sum().item()), int(eligible.sum().item()))
+        return eligible
+
     def state(self):
         return (self.robot.get_pos(), self.robot.get_quat(), self.robot.get_vel(), self.robot.get_ang(),
                 self.robot.get_dofs_position(self.dofs), self.robot.get_dofs_velocity(self.dofs))
@@ -143,6 +169,8 @@ class GenesisTracker:
         start_phase = self.phase if phase is None else phase
         self.index[ids] = int(start_phase*(len(self.ref["qpos"])-1))
         self.index[ids] = self.index[ids].clamp(0, len(self.ref["qpos"])-2)
+        self.start_index[ids] = self.index[ids]
+        self.episode_generation[ids] = self.curriculum.generation if phase is None else -1
         ref = self.ref["qpos"][self.index[ids]]
         velocity = self.ref["qvel"][self.index[ids]]
         qpos = self.robot.get_qpos()[ids].clone()
@@ -152,7 +180,9 @@ class GenesisTracker:
         self.robot.set_dofs_velocity(velocity[:, :6], self.base_dofs, envs_idx=ids)
         self.robot.set_dofs_velocity(velocity[:, 6:], self.dofs, envs_idx=ids)
         self.robot.control_dofs_position(ref[:, 7:], self.dofs, envs_idx=ids)
-        self.previous[ids] = 0; self.before_previous[ids] = 0
+        previous_action = (ref[:, 7:][:, self.active]-self.default[self.active])/.25
+        self.previous[ids] = previous_action
+        self.before_previous[ids] = previous_action
         self.age[ids] = 0; self.episode_return[ids] = 0
         self.lookahead[ids] = torch.randint(25, 76, (len(ids),), device=self.device)
         self.last_body[ids] = self.robot.get_links_pos(self.body_indices)[ids]
@@ -258,21 +288,27 @@ class GenesisTracker:
         reward, terms, error, angle = self.reward(action, measured, applied, saturation)
         self.episode_return += reward
         pos, quat, *_ = self.state()
-        failed = (error > self.config["failure_position_error"]) | (angle > self.config["failure_rotation_error"]) | (pos[:, 2] < .15)
-        failed |= ~torch.isfinite(pos).all(-1) | ~torch.isfinite(reward)
+        position_failure = error > self.config["failure_position_error"]
+        rotation_failure = angle > self.config["failure_rotation_error"]
+        height_failure = pos[:, 2] < .15
+        numerical_failure = ~torch.isfinite(pos).all(-1) | ~torch.isfinite(reward)
+        failed = position_failure | rotation_failure | height_failure | numerical_failure
         complete = self.index >= len(self.ref["qpos"])-1
         done = failed | complete
         self.before_previous = self.previous.clone(); self.previous = action.clone()
         self.history = torch.roll(self.history, -1, dims=1)
         self.history[:, -1] = self.proprio(self.state())
         ids = done.nonzero().flatten()
+        successes = (complete & ~failed)[ids]
+        eligible = self.record_completed(ids, successes)
         info = dict(base_error_m=error.detach(), reward_terms={k: v.detach() for k, v in terms.items()},
-                    success=(complete & ~failed)[ids].detach(), episode_return=self.episode_return[ids].clone(),
+                    success=successes.detach(), current_phase_episode=eligible.clone(),
+                    episode_steps=self.age[ids].clone(), start_frame=self.start_index[ids].clone(),
+                    position_failure=position_failure[ids], rotation_failure=rotation_failure[ids],
+                    height_failure=height_failure[ids], numerical_failure=numerical_failure[ids],
+                    episode_return=self.episode_return[ids].clone(),
                     completed_frames=self.index[ids].clone(), finished_env_ids=ids,
                     final_base_position=pos.clone())
-        for success in info["success"].tolist(): self.recent_success.append(success)
-        if len(self.recent_success) == self.recent_success.maxlen and np.mean(self.recent_success) >= .99:
-            self.phase = max(0., self.phase-.05); self.recent_success.clear()
         if autoreset: self.reset(ids)
         return self.observations(), reward, done, info
 
