@@ -87,6 +87,8 @@ def train(config, reference, resume=None):
                 failures = {k: [] for k in ("position_failure", "rotation_failure", "height_failure", "numerical_failure")}
                 rollout_phase = env.phase
                 term_totals = {}
+                action_diagnostics = dict(proposed_action_max=0., applied_action_max=0.,
+                                          action_clip_fraction=0., observation_clip_fraction=0.)
                 for _ in range(config["rollout_steps"]):
                     with torch.no_grad():
                         action = updater.act(state)
@@ -104,6 +106,11 @@ def train(config, reference, resume=None):
                     errors.append(info["base_error_m"].mean().item())
                     for key, values in info["reward_terms"].items():
                         term_totals[key] = term_totals.get(key, 0.)+.02*values.mean().item()/config["rollout_steps"]
+                    for key in action_diagnostics:
+                        if key.endswith("_max"):
+                            action_diagnostics[key] = max(action_diagnostics[key], info[key].max().item())
+                        else:
+                            action_diagnostics[key] += info[key].mean().item()/config["rollout_steps"]
                 losses = updater.update(state)
                 curriculum_report = env.advance_curriculum()
                 steps += config["rollout_steps"]*env.num_envs
@@ -118,6 +125,7 @@ def train(config, reference, resume=None):
                            **{k+"_rate": float(np.mean(v)) if v else "" for k, v in failures.items()},
                            base_error_m=float(np.mean(errors)), rollout_phase=rollout_phase, curriculum_phase=env.phase,
                            **curriculum_report,
+                           **action_diagnostics,
                            tracking_reward=sum(v for k, v in term_totals.items() if k.startswith(("base_", "joint_pos", "joint_vel", "contact_label", "contact_base", "contact_global"))),
                            penalty_reward=sum(v for k, v in term_totals.items() if not k.startswith(("base_", "joint_pos", "joint_vel", "contact_label", "contact_base", "contact_global"))),
                            seconds=time.perf_counter()-start, total_seconds=time.perf_counter()-clock,
@@ -126,7 +134,7 @@ def train(config, reference, resume=None):
                     writer = csv.DictWriter(file, fieldnames=list(row)); writer.writeheader()
                 writer.writerow(row); file.flush()
                 if i % log_interval == 0 or i == config["iterations"]:
-                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs")}), flush=True)
+                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "proposed_action_max", "applied_action_max", "action_clip_fraction", "observation_clip_fraction", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs")}), flush=True)
                 iteration = i
                 if i == 1 or i % config["checkpoint_interval"] == 0: save(i)
             save(iteration)

@@ -20,6 +20,10 @@ class GenesisTracker:
     def __init__(self, config, reference, render=False):
         import genesis as gs
         self.gs = gs; self.config = config
+        self.action_clip = float(config.get("action_clip", 10.))
+        self.observation_clip = float(config.get("observation_clip", 100.))
+        if self.action_clip <= 0 or self.observation_clip <= 0:
+            raise ValueError("Action and observation bounds must be positive")
         if config.get("noise", False):
             raise NotImplementedError("Observation/domain randomization is not implemented in this experiment")
         self.device = torch.device(config["device"])
@@ -111,7 +115,8 @@ class GenesisTracker:
                 bid = int(mj.body_parentid[bid])
         self.contact_ownership = ownership
         jointids = [mj.joint(n).id for n in self.names]
-        bounds = self.tensor(mj.jnt_range[jointids])[self.active]
+        self.joint_bounds = self.tensor(mj.jnt_range[jointids])
+        bounds = self.joint_bounds[self.active]
         self.soft_mid = bounds.mean(-1); self.soft_half = (bounds[:, 1]-bounds[:, 0])*.45
         self.all_indices = torch.arange(self.num_envs, device=self.device)
         self.index = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
@@ -230,7 +235,29 @@ class GenesisTracker:
                             refbody.flatten(1), self.ref["contact_flags"][k]), -1)
         if actor.shape[-1] != 468 or critic.shape[-1] != 727:
             raise ValueError(f"Observation dimensions: {actor.shape}, {critic.shape}")
-        return actor, critic
+        if not torch.isfinite(actor).all() or not torch.isfinite(critic).all():
+            raise FloatingPointError("Nonfinite observation before clipping; aborting corrupted rollout")
+        self.observation_clip_fraction = (actor.abs() > self.observation_clip).float().mean(-1)
+        return actor.clamp(-self.observation_clip, self.observation_clip), critic.clamp(-self.observation_clip, self.observation_clip)
+
+    def project_action(self, proposed):
+        """Map a raw Gaussian sample to the bounded command actually sent to PD."""
+        bounded = proposed.clamp(-self.action_clip, self.action_clip)
+        target = self.default[None].expand(self.num_envs, -1).clone()
+        target[:, self.active] += .25*bounded
+        target = target.clamp(self.joint_bounds[:, 0], self.joint_bounds[:, 1])
+        applied = (target[:, self.active]-self.default[self.active])/.25
+        return applied, target
+
+    def check_physics(self):
+        pos, quat, vel, ang, q, dq = self.state()
+        values = torch.cat((pos, quat, vel, ang, q, dq), -1)
+        invalid = ~torch.isfinite(values).all(-1)
+        invalid |= (pos.abs().amax(-1) > 100) | (vel.abs().amax(-1) > 100)
+        invalid |= (ang.abs().amax(-1) > 500) | (q.abs().amax(-1) > 20) | (dq.abs().amax(-1) > 200)
+        if invalid.any():
+            ids = invalid.nonzero().flatten()[:8].tolist()
+            raise FloatingPointError(f"Physics state outside sanity bounds in envs {ids}; rollout not used for PPO")
 
     def reward(self, action, measured, applied, saturation):
         pos, quat, vel, ang, q, dq = self.state()
@@ -268,8 +295,8 @@ class GenesisTracker:
     def step(self, action, autoreset=True):
         if action.shape != (self.num_envs, 23) or not torch.isfinite(action).all():
             raise ValueError("Invalid actions")
-        target = self.default[None].expand(self.num_envs, -1).clone()
-        target[:, self.active] += .25*action
+        proposed = action
+        action, target = self.project_action(proposed)
         self.robot.control_dofs_position(target, self.dofs)
         measured = torch.zeros(self.num_envs, 9, device=self.device)
         applied = torch.zeros(self.num_envs, device=self.device); saturation = applied.clone()
@@ -279,6 +306,7 @@ class GenesisTracker:
             raw = (self.kp*(target-q)-self.kd*dq)[:, self.active]
             saturation += (raw-raw.clamp(-self.effort[self.active], self.effort[self.active])).abs().sum(-1)/4
             self.scene.step()
+            self.check_physics()
             torque = self.robot.get_dofs_control_force(self.dofs)[:, self.active]
             applied += torque.square().sum(-1)/4
             force = self.robot.get_links_net_contact_force()[..., 2].abs() @ self.contact_ownership.T
@@ -309,8 +337,13 @@ class GenesisTracker:
                     episode_return=self.episode_return[ids].clone(),
                     completed_frames=self.index[ids].clone(), finished_env_ids=ids,
                     final_base_position=pos.clone())
+        info["proposed_action_max"] = proposed.abs().amax(-1)
+        info["applied_action_max"] = action.abs().amax(-1)
+        info["action_clip_fraction"] = ((proposed-action).abs() > 1e-5).float().mean(-1)
         if autoreset: self.reset(ids)
-        return self.observations(), reward, done, info
+        observations = self.observations()
+        info["observation_clip_fraction"] = self.observation_clip_fraction.clone()
+        return observations, reward, done, info
 
     def close(self):
         self.gs.destroy()

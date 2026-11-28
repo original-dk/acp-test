@@ -43,6 +43,49 @@ def test_old_phase_successes_do_not_promote_new_phase():
     assert not env.advance_curriculum()["curriculum_promoted"]
 
 
+def action_environment():
+    env = GenesisTracker.__new__(GenesisTracker)
+    env.num_envs = 2
+    env.active = list(range(23))
+    env.default = torch.zeros(29)
+    env.joint_bounds = torch.tensor([[-1.5, 1.5]]*29)
+    env.action_clip = 10.
+    return env
+
+
+def test_extreme_raw_actions_are_not_modified_and_pd_targets_are_bounded():
+    env = action_environment()
+    proposed = torch.full((2, 23), 1e12); proposed[1] *= -1
+    original = proposed.clone()
+    applied, target = env.project_action(proposed)
+    torch.testing.assert_close(proposed, original)
+    assert target.abs().max() <= 1.5
+    assert applied.abs().max() <= 6.
+    torch.testing.assert_close(.25*applied, target[:, env.active])
+
+
+def test_frozen_unstable_action_feedback_stays_bounded():
+    env = action_environment()
+    previous = torch.ones(2, 23)
+    before_previous = previous.clone()
+    for _ in range(100):
+        # A fixed policy with closed-loop gain > 1; no PPO updates are involved.
+        action, target = env.project_action(2*previous)
+        penalty = -.1*(action-previous).square().sum(-1)-.05*(action-2*previous+before_previous).square().sum(-1)
+        assert torch.isfinite(penalty).all()
+        assert action.abs().max() <= 6.
+        assert penalty.abs().max() < 100.
+        before_previous, previous = previous, action
+
+
+def test_finite_but_corrupted_physics_is_rejected():
+    env = action_environment()
+    env.state = lambda: (torch.zeros(2, 3), torch.ones(2, 4), torch.zeros(2, 3),
+                        torch.zeros(2, 3), torch.zeros(2, 29), torch.ones(2, 29)*1e8)
+    with pytest.raises(FloatingPointError, match="sanity bounds"):
+        env.check_physics()
+
+
 def reward_environment():
     env = GenesisTracker.__new__(GenesisTracker)
     env.active = list(range(23))

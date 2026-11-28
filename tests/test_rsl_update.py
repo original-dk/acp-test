@@ -83,3 +83,22 @@ def test_rsl_kl_guard_restores_native_weights_and_optimizer():
         for name, value in state.items():
             torch.testing.assert_close(after_state[key][name], value, rtol=0, atol=0)
     assert updater.algorithm.learning_rate == pytest.approx(1/1.5)
+
+
+def test_rsl_stores_raw_sample_while_environment_applies_projected_target():
+    from acp_stairs.genesis_env import GenesisTracker
+    updater = RslPPOUpdater(config(), 2, "cpu")
+    with torch.no_grad():
+        updater.algorithm.actor.mlp.output_layer.weight.zero_()
+        updater.algorithm.actor.mlp.output_layer.bias.fill_(1000.)
+        state = (torch.zeros(2, 468), torch.zeros(2, 727))
+        raw = updater.act(state)
+        original = raw.clone()
+    env = GenesisTracker.__new__(GenesisTracker)
+    env.num_envs = 2; env.active = list(range(23)); env.default = torch.zeros(29)
+    env.joint_bounds = torch.tensor([[-1.5, 1.5]]*29); env.action_clip = 10.
+    applied, target = env.project_action(raw)
+    updater.process_step(state, torch.zeros(2), torch.zeros(2, dtype=torch.bool))
+    torch.testing.assert_close(updater.algorithm.storage.actions[0], original)
+    torch.testing.assert_close(raw, original)
+    assert applied.abs().max() <= 6. and target.abs().max() <= 1.5
