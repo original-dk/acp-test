@@ -1,0 +1,18 @@
+.venv/
+.uv-cache/
+.uv-python/
+__pycache__/
+.pytest_cache/
+.idea/
+.ruff_cache/
+third_party/
+data/raw/*
+!data/raw/.gitkeep
+data/processed/
+output/
+tmp/
+*.egg-info/
+# Local conversation export and downloaded research material.
+/doc.pdf
+/docs/acp-paper.pdf
+/docs/acp-paper.txt

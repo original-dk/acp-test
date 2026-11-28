@@ -1,0 +1,32 @@
+# ACP Table S6 Stage 1. Local environment count is reduced for CPU execution.
+seed: 42
+num_envs: 8
+iterations: 100
+rollout_steps: 24
+epochs: 5
+minibatches: 8
+clip: 0.2
+value_coefficient: 1.0
+max_grad_norm: 1.0
+gamma: 0.99
+gae_lambda: 0.95
+learning_rate: 0.0001
+target_kl: 0.02
+entropy_coefficient: 0.006
+hidden: [512, 256, 128]
+initial_std: 0.3 # implementation choice
+checkpoint_interval: 25
+device: cpu
+readable_mimic_root: D:/pycharm_project/readable-mimic
+num_threads: 2
+asset_path: D:/pycharm_project/readable-mimic/data/g1_description/g1_29dof.xml
+motion_path: data/raw/CMU__83__83_35_stageii.csv
+source_fps: 30
+motion_yaw: 180
+contact_tolerance: 0.015
+max_reference_penetration: 0.06
+initial_phase: 0.9
+curriculum_success_window: 20
+failure_position_error: 0.6
+failure_rotation_error: 1.2
+noise: false # domain randomization / observation noise not yet implemented

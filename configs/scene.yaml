@@ -1,0 +1,20 @@
+stairs:
+  count: 3
+  rise: 0.135
+  run: 0.34
+  width: 1.2
+  start_x: 1.36
+  landing: 0.8
+timestep: 0.005
+control_decimation: 4
+# Order is a project data contract, not a claim about official code order.
+bodies:
+  left_foot: left_ankle_roll_link
+  right_foot: right_ankle_roll_link
+  left_knee: left_knee_link
+  right_knee: right_knee_link
+  left_hand: left_wrist_yaw_link
+  right_hand: right_wrist_yaw_link
+  left_elbow: left_elbow_link
+  right_elbow: right_elbow_link
+  pelvis: pelvis

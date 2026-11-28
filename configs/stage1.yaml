@@ -1,0 +1,20 @@
+# Source: arXiv:2610.31608v1, Table S6 (Stage 1).
+# num_envs is a local CPU prototype override; paper uses 12000 per worker.
+seed: 42
+num_envs: 4
+iterations: 100
+rollout_steps: 24
+epochs: 5
+minibatches: 8
+clip: 0.2
+value_coefficient: 1.0
+max_grad_norm: 1.0
+gamma: 0.99
+gae_lambda: 0.95
+learning_rate: 0.0001
+target_kl: 0.02
+entropy_coefficient: 0.006
+hidden: [512, 256, 128]
+initial_std: 1.0 # prototype choice; not specified in Table S6
+checkpoint_interval: 25
+device: cpu
