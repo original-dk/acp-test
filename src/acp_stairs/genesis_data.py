@@ -6,15 +6,36 @@ import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
+from scipy.ndimage import maximum_filter1d, uniform_filter1d
 from scipy.spatial.transform import Rotation, Slerp
 
 from .csvplay import read_csv
-from .motion import geometric_contacts, upcoming_targets
+from .motion import geom_owners, geometric_contacts, upcoming_targets
 from .scene import ROOT, body_ids, settings
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def lift_penetrating_feet(model, data, qpos, owners):
+    """Raise the root smoothly where a foot penetrates a walkable surface."""
+    lift = np.zeros(len(qpos))
+    for i, pose in enumerate(qpos):
+        data.qpos[:] = pose
+        mujoco.mj_forward(model, data)
+        for contact in data.contact:
+            terrain, foot = map(int, contact.geom)
+            normal_z = contact.frame[2]
+            if model.geom_bodyid[foot] == 0:
+                terrain, foot = foot, terrain
+                normal_z = -normal_z
+            if model.geom_bodyid[terrain] == 0 and owners[foot] in (0, 1) and normal_z > .99:
+                lift[i] = max(lift[i], -contact.dist / normal_z)
+    # The local maximum keeps the smoothed correction above each frame's required lift.
+    lift = uniform_filter1d(maximum_filter1d(lift, size=9, mode="nearest"), size=9, mode="nearest")
+    qpos[:, 2] += lift
+    return float(lift.max())
 
 
 def prepare(config, output=None):
@@ -50,12 +71,12 @@ def prepare(config, output=None):
     resampled[:, 3:7] = Slerp(tsource, Rotation.from_quat(q[:, 3:7], scalar_first=True))(times).as_quat(scalar_first=True)
     # One constant vertical alignment from first-frame foot collision geometry to floor.
     data.qpos[:] = resampled[0]; mujoco.mj_forward(model, data)
-    from .motion import geom_owners
     owners = geom_owners(model)
     sole_distances = [mujoco.mj_geomDistance(model, data, int(g), model.geom("floor").id, 1., None)
                       for g in np.flatnonzero(np.isin(owners, [0, 1]))]
     zoffset = -min(sole_distances)
     resampled[:, 2] += zoffset
+    foot_lift = lift_penetrating_feet(model, data, resampled, owners)
     qvel = np.zeros((len(times), model.nv))
     for t in range(len(times)-1):
         mujoco.mj_differentiatePos(model, qvel[t], .02, resampled[t], resampled[t+1])
@@ -73,7 +94,7 @@ def prepare(config, output=None):
     metadata = dict(source=str(source.resolve()), source_sha256=digest(source),
                     asset_path=str(asset), asset_sha256=digest(asset), stairs=stairs,
                     source_fps=config["source_fps"], fps=50, synthetic=False,
-                    yaw_degrees=config["motion_yaw"], zoffset_m=zoffset,
+                    yaw_degrees=config["motion_yaw"], zoffset_m=zoffset, max_foot_lift_m=foot_lift,
                     joint_names=joint_names, active_indices=active, wrist_indices=wrists,
                     label_method="MuJoCo signed geometry proximity, not contact forces",
                     max_penetration_m=penetration, body_names=list(settings()["bodies"]))
