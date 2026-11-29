@@ -91,6 +91,8 @@ def test_finite_but_corrupted_physics_is_rejected():
 
 def reward_environment():
     env = GenesisTracker.__new__(GenesisTracker)
+    env.base_position_weight = 3.
+    env.landing_weight = 0.
     env.active = list(range(23))
     env.index = torch.zeros(2, dtype=torch.long)
     qpos = torch.zeros(1, 36); qpos[:, 2:4] = 1
@@ -142,6 +144,13 @@ def test_extra_contact_is_penalized_and_moving_drift_reduces_reward():
     assert (drifted < baseline).all()
     assert (terms["base_pos"] < 3).all()
     torch.testing.assert_close(terms["contact_base"], torch.full((2,), 2.))
+
+
+def test_top_tread_requires_position_inside_landing_and_above_surface():
+    env = GenesisTracker.__new__(GenesisTracker)
+    env.stairs = dict(start_x=1.36, count=3, run=.34, landing=.8, width=1.2, rise=.135)
+    feet = torch.tensor([[1.91, 0., .45], [2.2, .7, .45], [2.2, 0., .30], [2.2, 0., .45]])
+    assert env.feet_on_top_tread(feet).tolist() == [False, False, False, True]
 
 
 def test_reset_records_actual_controller_target_as_previous_action():

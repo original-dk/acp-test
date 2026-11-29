@@ -50,6 +50,9 @@ def lift_penetrating_feet(model, data, qpos, owners):
 def prepare(config, output=None):
     if not np.isfinite(config["source_fps"]) or config["source_fps"] <= 0:
         raise ValueError("source_fps must be finite and positive")
+    foot_tolerance = config.get("foot_contact_tolerance")
+    if foot_tolerance is not None and (not np.isfinite(foot_tolerance) or foot_tolerance < 0):
+        raise ValueError("foot_contact_tolerance must be finite and nonnegative")
     asset = Path(config["asset_path"]).resolve()
     source = Path(config["motion_path"])
     if not source.is_absolute(): source = ROOT / source
@@ -94,7 +97,8 @@ def prepare(config, output=None):
     for qpos, velocity in zip(resampled, qvel):
         data.qpos[:], data.qvel[:] = qpos, velocity
         mujoco.mj_forward(model, data)
-        f, p, distance = geometric_contacts(model, data, config["contact_tolerance"], True)
+        f, p, distance = geometric_contacts(model, data, config["contact_tolerance"], True,
+                                             foot_tolerance=foot_tolerance)
         bodies.append(data.xpos[body_ids(model)].copy())
         flags.append(f); points.append(p); minimum.append(distance)
     flags, points = np.asarray(flags), np.asarray(points)
@@ -107,6 +111,8 @@ def prepare(config, output=None):
                     joint_names=joint_names, active_indices=active, wrist_indices=wrists,
                     label_method="MuJoCo signed geometry proximity, not contact forces",
                     max_penetration_m=penetration, body_names=list(settings()["bodies"]))
+    if foot_tolerance is not None:
+        metadata["foot_contact_tolerance"] = foot_tolerance
     output = Path(output) if output is not None else ROOT / "data/processed/genesis_stairs.npz"
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output, qpos=resampled, qvel=qvel, body_positions=bodies,

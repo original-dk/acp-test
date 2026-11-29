@@ -32,6 +32,8 @@ def main():
             config[key] = value
     for key in ("readable_mimic_root", "asset_path", "motion_path"):
         config[key] = str((ROOT / config[key]).resolve())
+    # Report clip completion separately from the stricter physical landing check.
+    config["require_top_tread"] = False
     config["num_envs"] = args.num_envs
     config["critic_dim"] = saved["config"].get("critic_dim", 727)
     output = ROOT / "output" / f"diagnosis-{time.time_ns()}"
@@ -54,6 +56,8 @@ def main():
                 trace = []
                 first_failure = torch.full((env.num_envs,), -1, device=env.device, dtype=torch.long)
                 successes = failures = 0
+                first_episode_successes = first_episode_top_tread_successes = 0
+                finished_once = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
                 for step in range(args.steps):
                     with torch.no_grad():
                         mean = updater.deterministic_action(state)
@@ -83,6 +87,12 @@ def main():
                                   rotation_failure=info["rotation_failure"].cpu().clone())
                     trace.append(sample)
                     ids = info["finished_env_ids"]
+                    first = ~finished_once[ids]
+                    if first.any():
+                        landed = env.top_tread_contact(ids, info["measured_contacts"])
+                        first_episode_successes += int((first & info["success"]).sum())
+                        first_episode_top_tread_successes += int((first & info["success"] & landed).sum())
+                    finished_once[ids] = True
                     bad = ids[~info["success"]]
                     first_failure[bad[first_failure[bad] < 0]] = step
                     successes += int(info["success"].sum())
@@ -93,6 +103,9 @@ def main():
                 filename = f"phase_{phase:.2f}_{mode}.pt"
                 torch.save(trace, output / filename)
                 result = dict(phase=phase, mode=mode, successes=successes, failures=failures,
+                              first_episodes_completed=int(finished_once.sum()),
+                              first_episode_successes=first_episode_successes,
+                              first_episode_top_tread_successes=first_episode_top_tread_successes,
                               first_failure_step=first_failure.cpu().tolist(),
                               raw_action_max=max(x["raw_action"].abs().max().item() for x in trace),
                               mean_reward=float(torch.stack([x["reward"] for x in trace]).mean()), trace=filename)

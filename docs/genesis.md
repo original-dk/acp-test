@@ -125,6 +125,27 @@ CPU 物理测试不能证明 CUDA 内核或训练吞吐已验证。本机没有�
 
 ## 排查日志
 
+可用 `python prepare.py --foot-contact-tolerance 0.02 --reference data/processed/genesis_stairs_foot20mm.npz`
+生成独立的脚部接触标签实验参考。该参数以米为单位，只改变左右脚的离线几何标签及由其计算的接触目标。
+训练、诊断和评估均传入同一个 `--reference` 路径。默认参考仍用 0.015 m。
+续训时可用 `--curriculum-phase-step 0.025` 测试更密的 CSI 初始化点。
+该实验从 checkpoint 的各环境 phase 继续推进，论文复现的默认步长仍为 0.05。
+可用 `--base-position-weight 6` 单独测试较强的根位置跟踪奖励，论文默认权重为 3。
+
+本楼梯实验中，从原配置第 1850 轮 checkpoint 开始，使用步长 0.025 续训到第 2325 轮，
+再用步长 0.0125 续训到第 2750 轮，之后保持步长 0.0125 并将根位置权重提高到 6。
+使用原始参考数据的第 4575 轮 checkpoint，从第 0 帧开始达到轨迹完成阈值 64/64 次，
+但脚没有登上末级台面。标准评估的 `success` 还要求两只脚均位于末级台面并测到接触。
+可用 `--landing-weight 4` 在有参考末级支撑的帧上训练足部世界坐标跟踪。
+启用 `--require-top-tread` 后，只有轨迹完成且双脚在末级台面接触的回合才能推进 CSI。
+续训可用 `--restart-curriculum-phase 0.75` 将所有环境的起点移到已验证可登顶的参考区间，
+继续使用 checkpoint 中的策略和优化器状态。
+本次在第 4575 轮开启末级奖励，从第 4875 轮 checkpoint 以
+`--curriculum-phase-step 0.025 --base-position-weight 6 --landing-weight 4 --require-top-tread --restart-curriculum-phase 0.75`
+续训。第 5350 轮通过从第 0 帧开始的末级落脚验收，确定性和带探索噪声的首回合
+完成率分别为 64/64 和 63/64。标准评估平均根位置误差为 0.094 m。
+这些参数用于本楼梯复现实验，默认训练仍使用论文的奖励和课程步长。
+
 每 50 轮及 CSI 新最低阶段输出摘要，CSV 每轮保存。`step_diagnostics.jsonl` 每个控制步记录观测组幅度、动作采样/均值、std、奖励、位置误差、重置校验误差，以及按初始化帧分组的完成数、失败原因与终止进度。
 
 原始动作超过 10 或相邻轮奖励下降超过 .08 时保存 `anomaly_XXXXXX_原因.pt`，每类原因最多三个、同类间隔至少25轮；异常退出额外保存。包含策略/优化器/RNG、最近96步的选定样本及当轮异常环境的采样序列。它是诊断现场，不保证精确恢复物理引擎内部状态，不改变 PPO 更新。

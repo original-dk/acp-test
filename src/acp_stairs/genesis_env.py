@@ -25,6 +25,12 @@ class GenesisTracker:
             raise ValueError("Expected 353 critic features (727 only for legacy diagnostic probes)")
         self.action_clip = float(config.get("action_clip", 10.))
         self.observation_clip = float(config.get("observation_clip", 100.))
+        self.base_position_weight = float(config.get("base_position_weight", 3.))
+        self.landing_weight = float(config.get("landing_weight", 0.))
+        if not np.isfinite(self.base_position_weight) or self.base_position_weight < 0:
+            raise ValueError("base_position_weight must be finite and nonnegative")
+        if not np.isfinite(self.landing_weight) or self.landing_weight < 0:
+            raise ValueError("landing_weight must be finite and nonnegative")
         if self.action_clip <= 0 or self.observation_clip <= 0:
             raise ValueError("Action and observation bounds must be positive")
         if config.get("noise", False):
@@ -142,6 +148,17 @@ class GenesisTracker:
 
     def tensor(self, x):
         return torch.as_tensor(x, dtype=torch.float32, device=self.device)
+
+    def feet_on_top_tread(self, feet):
+        stairs = self.stairs
+        x0 = stairs["start_x"] + (stairs["count"]-1)*stairs["run"]
+        x1 = x0 + stairs["run"] + stairs["landing"]
+        x, y, z = feet.unbind(-1)
+        return (x >= x0) & (x <= x1) & (y.abs() <= stairs["width"]/2) & (z >= stairs["count"]*stairs["rise"])
+
+    def top_tread_contact(self, ids, measured_contacts):
+        feet = self.robot.get_links_pos(self.body_indices)[ids, :2]
+        return (self.feet_on_top_tread(feet) & measured_contacts[ids, :2].bool()).all(-1)
 
     @property
     def phase(self):
@@ -287,7 +304,7 @@ class GenesisTracker:
         acceleration = ((body_velocity-self.last_body_velocity)/.02).norm(dim=-1).sum(-1)
         acceleration = torch.where(self.age >= 2, acceleration, 0)
         terms = dict(
-            base_pos=3*torch.exp(-moving*error/.25-angle.square()),
+            base_pos=self.base_position_weight*torch.exp(-moving*error/.25-angle.square()),
             base_vel=torch.exp(-(vel-refv[:, :3]).square().sum(-1)-(ang-refang).square().sum(-1)/9),
             joint_pos=2.5*torch.exp(-qerror.square().sum(-1)/4),
             joint_vel=.5*torch.exp(-(dq[:, self.active]-refv[:, 6:][:, self.active]).square().sum(-1)/100),
@@ -302,6 +319,11 @@ class GenesisTracker:
             velocity_limits=-(abs(dq[:, self.active])-.9*self.speed_limits).clamp(0, 1).sum(-1),
             contact_acc=-.01*acceleration.clamp_max(1e4),
         )
+        if self.landing_weight:
+            reference_feet = self.ref["body_positions"][self.index, :2]
+            stance = self.ref["contact_flags"][self.index, :2] * self.feet_on_top_tread(reference_feet)
+            foot_error = (bodies[:, :2]-reference_feet).square().sum(-1)
+            terms["contact_global_landing"] = self.landing_weight*(stance*torch.exp(-foot_error/.09)).mean(-1)
         self.last_body = bodies.clone(); self.last_body_velocity = body_velocity
         return .02*sum(terms.values()), terms, error.sqrt(), angle
 
@@ -341,6 +363,8 @@ class GenesisTracker:
         self.history[:, -1] = self.proprio(self.state())
         ids = done.nonzero().flatten()
         successes = (complete & ~failed)[ids]
+        if self.config.get("require_top_tread", False) and len(ids):
+            successes &= self.top_tread_contact(ids, measured)
         eligible = self.record_completed(ids, successes)
         info = dict(base_error_m=error.detach(), reward_terms={k: v.detach() for k, v in terms.items()},
                     success=successes.detach(), current_phase_episode=eligible.clone(),

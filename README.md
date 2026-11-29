@@ -1,6 +1,6 @@
 # ACP 爬楼梯实验
 
-使用 Genesis 和 RSL-RL 6.0.0 的 PPO 训练 ACP Stage 1，用 MuJoCo 查看参考动作。这是独立实验实现，当前尚未训练出稳定上楼策略。
+使用 Genesis 和 RSL-RL 6.0.0 的 PPO 训练 ACP Stage 1，用 MuJoCo 查看参考动作。这是独立实验实现。本楼梯的续训策略已通过从第 0 帧开始的末级双脚落脚验证，训练步骤见 [训练说明](docs/genesis.md)。
 
 ## 安装
 

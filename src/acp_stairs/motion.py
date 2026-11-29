@@ -29,7 +29,7 @@ def geom_owners(model):
     return owners
 
 
-def geometric_contacts(model, data, tolerance=.015, include_min_distance=False):
+def geometric_contacts(model, data, tolerance=.015, include_min_distance=False, *, foot_tolerance=None):
     """Proximity labels for kinematic reference frames, NOT physical force labels."""
     flags = np.zeros(9, dtype=bool)
     positions = np.zeros((9, 3))
@@ -43,7 +43,8 @@ def geometric_contacts(model, data, tolerance=.015, include_min_distance=False):
             d = mujoco.mj_geomDistance(model, data, int(g), int(h), .1, segment)
             min_distance = min(min_distance, d)
             b = owners[g]
-            if d <= tolerance and d < distances[b]:
+            threshold = foot_tolerance if foot_tolerance is not None and b in (0, 1) else tolerance
+            if d <= threshold and d < distances[b]:
                 flags[b], distances[b] = True, d
                 positions[b] = segment[3:]
     if include_min_distance:

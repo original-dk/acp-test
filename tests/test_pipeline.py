@@ -6,6 +6,29 @@ from acp_stairs.scene import ROOT, build_scene, load_model, scan, settings
 from acp_stairs.motion import fixture, load_clip, upcoming_targets
 
 
+def test_geometric_contact_foot_tolerance_does_not_change_other_labels():
+    import mujoco
+    from acp_stairs.motion import geometric_contacts
+
+    bodies = "".join(
+        f'<body name="{name}" pos="{index} 0 0.027">'
+        '<geom type="sphere" size="0.01"/></body>'
+        for index, name in enumerate(settings()["bodies"].values())
+    )
+    model = mujoco.MjModel.from_xml_string(
+        '<mujoco><worldbody><geom type="plane" size="20 20 .1"/>'
+        f'{bodies}</worldbody></mujoco>'
+    )
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    baseline, _ = geometric_contacts(model, data)
+    adjusted, points = geometric_contacts(model, data, foot_tolerance=.02)
+    assert not baseline.any()
+    assert adjusted.tolist() == [True, True] + [False] * 7
+    np.testing.assert_allclose(points[:2, 2], 0., atol=1e-12)
+
+
 def test_upcoming_horizon_and_invalid_mask():
     flags = np.zeros((6, 9), dtype=bool); flags[3, 0] = True
     positions = np.zeros((6, 9, 3)); positions[3, 0] = [1, 2, 3]

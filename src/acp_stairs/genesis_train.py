@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import yaml
 
-from .genesis_data import prepare
+from .genesis_data import matches_reference_digest, prepare
 from .genesis_env import GenesisTracker
 from .scene import ROOT
 
@@ -29,18 +29,27 @@ def train(config, reference, resume=None):
     iteration = 0; steps = 0
     if resume:
         saved = torch.load(resume, map_location=env.device, weights_only=False)
+        for key, config_key in (("source_sha256", "motion_path"), ("asset_sha256", "asset_path")):
+            if not matches_reference_digest(ROOT / config[config_key], saved["reference_metadata"][key]):
+                raise ValueError(f"Resume reference mismatch: {key}")
         if saved["reference_metadata"] != env.meta:
             # Absolute root paths can differ after server migration; compare content and terrain.
-            for key in ("source_sha256", "asset_sha256", "stairs", "active_indices", "zoffset_m"):
+            for key in ("stairs", "active_indices", "zoffset_m"):
                 if saved["reference_metadata"][key] != env.meta[key]:
                     raise ValueError(f"Resume reference mismatch: {key}")
         if saved.get("training_semantics_version") != 4 or "rsl_rl" not in saved:
             raise ValueError("CSI and critic layout changed. Start a new training run; use diagnose.py to probe old checkpoints.")
         updater.algorithm.load(saved["rsl_rl"], load_cfg=None, strict=True)
         iteration = saved["iteration"]; steps = saved["steps"]
-        env.phase = saved["curriculum_phase"]
-        env.curriculum.phases.copy_(saved["curriculum_phases"].to(env.device))
-        env.curriculum.best = env.curriculum.phases.min().item()
+        restart_phase = config.get("restart_curriculum_phase")
+        if restart_phase is None:
+            env.phase = saved["curriculum_phase"]
+            env.curriculum.phases.copy_(saved["curriculum_phases"].to(env.device))
+            env.curriculum.best = env.curriculum.phases.min().item()
+        else:
+            if not 0 <= restart_phase <= .99:
+                raise ValueError("restart_curriculum_phase must be in [0, 0.99]")
+            env.phase = restart_phase
         torch.set_rng_state(saved["torch_rng"].cpu())
         random.setstate(saved["python_rng"]); np.random.set_state(saved["numpy_rng"])
         if env.device.type == "cuda" and saved.get("cuda_rng") is not None:
@@ -169,8 +178,10 @@ def train(config, reference, resume=None):
 
 
 def evaluate(config, reference, checkpoint, video=None):
-    config = dict(config, num_envs=1)
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    config = dict(config, num_envs=1, require_top_tread=False,
+                  base_position_weight=saved["config"].get("base_position_weight", 3.),
+                  landing_weight=saved["config"].get("landing_weight", 0.))
     env = GenesisTracker(config, reference, render=bool(video))
     for key in ("source_sha256", "asset_sha256", "stairs", "active_indices", "zoffset_m"):
         if saved["reference_metadata"][key] != env.meta[key]: raise ValueError(f"Evaluation mismatch: {key}")
@@ -192,7 +203,11 @@ def evaluate(config, reference, checkpoint, video=None):
                 rgb, *_ = env.camera.render(rgb=True)
                 frames.append(np.asarray(rgb).reshape(640, 960, 3))
             if done.item(): break
-        report = dict(success=bool(info["success"][0]), completed_frames=t+1,
+        feet = env.robot.get_links_pos(env.body_indices)[0, :2]
+        top_tread = bool(env.top_tread_contact(env.all_indices, info["measured_contacts"])[0])
+        trajectory_complete = bool(info["success"][0])
+        report = dict(success=trajectory_complete and top_tread, trajectory_complete=trajectory_complete,
+                      top_tread_reached=top_tread, final_foot_positions=feet.tolist(), completed_frames=t+1,
                       reference_frames=len(env.ref["qpos"]), mean_base_error_m=float(np.mean(errors)),
                       return_=total, final_base_position=info["final_base_position"][0].tolist(),
                       evaluation_phase=0., simulator="Genesis", device=str(env.device),
@@ -218,9 +233,15 @@ def main(command="train"):
     if command == "train":
         parser.add_argument("--num-envs", type=int)
         parser.add_argument("--iterations", type=int)
+        parser.add_argument("--curriculum-phase-step", type=float)
+        parser.add_argument("--base-position-weight", type=float)
+        parser.add_argument("--landing-weight", type=float)
+        parser.add_argument("--require-top-tread", action="store_true", default=None)
+        parser.add_argument("--restart-curriculum-phase", type=float)
         parser.add_argument("--resume")
     elif command == "prepare":
         parser.add_argument("--motion")
+        parser.add_argument("--foot-contact-tolerance", type=float)
     elif command == "evaluate":
         parser.add_argument("--checkpoint", required=True)
         parser.add_argument("--video")
@@ -228,11 +249,14 @@ def main(command="train"):
         raise ValueError(f"Unknown operation: {command}")
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    for key in ("num_envs", "iterations"):
+    for key in ("num_envs", "iterations", "curriculum_phase_step", "base_position_weight",
+                "landing_weight", "require_top_tread", "restart_curriculum_phase"):
         if getattr(args, key, None) is not None: config[key] = getattr(args, key)
     config["readable_mimic_root"] = str((ROOT / config["readable_mimic_root"]).resolve())
     config["asset_path"] = str((ROOT / config["asset_path"]).resolve())
     if getattr(args, "motion", None): config["motion_path"] = args.motion
+    if getattr(args, "foot_contact_tolerance", None) is not None:
+        config["foot_contact_tolerance"] = args.foot_contact_tolerance
     if command == "prepare": prepare(config, args.reference)
     elif command == "train":
         if not Path(args.reference).exists(): prepare(config, args.reference)
