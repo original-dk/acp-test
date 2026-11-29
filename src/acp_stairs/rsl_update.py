@@ -1,4 +1,4 @@
-"""Native RSL-RL 6.0.0 PPO, with an outer whole-update KL rejection guard."""
+"""Native RSL-RL PPO with one KL controller and same-batch backtracking."""
 from copy import deepcopy
 import math
 
@@ -14,6 +14,9 @@ class RslPPOUpdater:
         if config["target_kl"] <= 0 or config.get("kl_stop_multiplier", 2.) <= 0:
             raise ValueError("KL target and stop multiplier must be positive")
         self.config, self.device, self.num_envs = config, device, num_envs
+        self.consecutive_rejections = 0
+        if config.get("kl_max_retries", 8) < 0:
+            raise ValueError("kl_max_retries must be nonnegative")
         groups = {"actor": ["actor"], "critic": ["critic"]}
         obs = self.observations((torch.zeros(num_envs, 468, device=device),
                                  torch.zeros(num_envs, config.get("critic_dim", 353), device=device)))
@@ -30,7 +33,7 @@ class RslPPOUpdater:
             clip_param=config["clip"], gamma=config["gamma"], lam=config["gae_lambda"],
             value_loss_coef=config["value_coefficient"], entropy_coef=config["entropy_coefficient"],
             learning_rate=config["learning_rate"], max_grad_norm=config["max_grad_norm"],
-            desired_kl=config["target_kl"], schedule="adaptive", device=str(device))
+            desired_kl=config["target_kl"], schedule="fixed", device=str(device))
 
     def observations(self, state):
         return TensorDict(dict(actor=state[0], critic=state[1]), batch_size=[self.num_envs], device=self.device)
@@ -76,16 +79,38 @@ class RslPPOUpdater:
         rng_before = torch.get_rng_state()
         cuda_rng_before = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         previous_lr = alg.learning_rate
-        losses, _ = alg.update()  # All PPO optimization and per-minibatch KL scheduling is official RSL-RL.
-        with torch.no_grad():
-            alg.actor.distribution.update(alg.actor(obs))
-            kl_values = alg.actor.get_kl_divergence(old_params, alg.actor.output_distribution_params)
-            attempted_kl = kl_values.mean().item()
-            audit.update(post_update_kl_max=kl_values.max().item(),
-                         post_update_kl_p99=torch.quantile(kl_values.float(), .99).item())
+        rate = previous_lr
         limit = self.config["target_kl"]*self.config.get("kl_stop_multiplier", 2.)
-        rejected = not math.isfinite(attempted_kl) or attempted_kl > limit
-        if rejected:
+        attempts = []
+        for retry in range(self.config.get("kl_max_retries", 8)+1):
+            if retry:
+                alg.load(snapshot, load_cfg=None, strict=True)
+                alg.optimizer.zero_grad(set_to_none=True)
+                # Replay the identical minibatch ordering, changing only the rate.
+                torch.set_rng_state(rng_before)
+                if cuda_rng_before is not None:
+                    torch.cuda.set_rng_state_all(cuda_rng_before)
+                alg.storage.step = alg.storage.num_transitions_per_env
+            alg.learning_rate = rate
+            for group in alg.optimizer.param_groups:
+                group["lr"] = rate
+            try:
+                losses, _ = alg.update()
+            except Exception:
+                alg.load(snapshot, load_cfg=None, strict=True)
+                alg.optimizer.zero_grad(set_to_none=True)
+                raise
+            with torch.no_grad():
+                alg.actor.distribution.update(alg.actor(obs))
+                kl_values = alg.actor.get_kl_divergence(old_params, alg.actor.output_distribution_params)
+                attempted_kl = kl_values.mean().item()
+                audit.update(post_update_kl_max=kl_values.max().item(),
+                             post_update_kl_p99=torch.quantile(kl_values.float(), .99).item())
+            rejected = (not all(math.isfinite(v) for v in losses.values())
+                        or not math.isfinite(attempted_kl) or attempted_kl > limit)
+            attempts.append(dict(learning_rate=rate, kl=attempted_kl, accepted=not rejected))
+            if not rejected:
+                break
             directory = getattr(self, "diagnostic_dir", None)
             filename = "ppo_rejection_extreme.pt" if attempted_kl > 1 else "ppo_rejection_first.pt"
             if directory is not None and not (directory / filename).exists():
@@ -100,15 +125,30 @@ class RslPPOUpdater:
                     distribution_params=tuple(p.detach().cpu().clone() for p in st.distribution_params),
                     torch_rng=rng_before, cuda_rng=cuda_rng_before), directory / filename)
                 print(f"Saved rejected PPO batch for replay: {directory / filename}", flush=True)
-            # Restore native network states and Adam moments together.
+            rate = max(self.config.get("minimum_learning_rate", 1e-8), rate*.5)
+        used_rate = attempts[-1]["learning_rate"]
+        if rejected:
             alg.load(snapshot, load_cfg=None, strict=True)
             alg.optimizer.zero_grad(set_to_none=True)
-            alg.learning_rate = max(1e-6, previous_lr/1.5)
-            for group in alg.optimizer.param_groups: group["lr"] = alg.learning_rate
+            next_rate = rate
+            self.consecutive_rejections += 1
+        else:
+            self.consecutive_rejections = 0
+            # Only this controller changes the rate. Never increase during retries.
+            next_rate = used_rate
+            if len(attempts) == 1 and attempted_kl < self.config["target_kl"]*.5:
+                next_rate = min(self.config.get("maximum_learning_rate", 1e-3), used_rate*1.5)
+            elif attempted_kl > self.config["target_kl"]:
+                next_rate = max(self.config.get("minimum_learning_rate", 1e-8), used_rate/1.5)
+        alg.learning_rate = next_rate
+        for group in alg.optimizer.param_groups:
+            group["lr"] = next_rate
         if not all(math.isfinite(v) for v in losses.values()):
-            raise FloatingPointError("RSL-RL produced nonfinite losses")
+            raise FloatingPointError("RSL-RL losses remained nonfinite after backtracking; model restored")
+        audit.update(update_retry_count=len(attempts)-1, update_attempts=attempts,
+                     update_learning_rate=used_rate, consecutive_rejections=self.consecutive_rejections)
         return dict(policy_loss=losses["surrogate"], value_loss=losses["value"], entropy=-losses["entropy"],
-                    kl=0. if rejected else attempted_kl, max_attempted_kl=attempted_kl,
+                    kl=0. if rejected else attempted_kl, max_attempted_kl=max(x["kl"] for x in attempts),
                     kl_early_stop=rejected, accepted_epochs=0 if rejected else self.config["epochs"],
                     optimizer_steps=0 if rejected else self.config["epochs"]*self.config["minibatches"],
                     learning_rate=alg.learning_rate, **audit)

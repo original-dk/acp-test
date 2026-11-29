@@ -60,7 +60,7 @@ def test_official_rsl_gae_asymmetric_observations_update_and_checkpoint(device):
 
 def test_rsl_kl_guard_restores_native_weights_and_optimizer(tmp_path):
     torch.manual_seed(19)
-    cfg = dict(config(), epochs=2, device="cpu")
+    cfg = dict(config(), epochs=2, device="cpu", kl_max_retries=0)
     updater = RslPPOUpdater(cfg, 2, "cpu")
     warm_final, _ = collect(updater, "cpu")
     assert updater.update(warm_final)["optimizer_steps"] > 0
@@ -83,7 +83,7 @@ def test_rsl_kl_guard_restores_native_weights_and_optimizer(tmp_path):
     for key, state in before_state.items():
         for name, value in state.items():
             torch.testing.assert_close(after_state[key][name], value, rtol=0, atol=0)
-    assert updater.algorithm.learning_rate == pytest.approx(1/1.5)
+    assert updater.algorithm.learning_rate == pytest.approx(.5)
     bundle_path = next(tmp_path.glob("ppo_rejection_*.pt"))
     bundle = torch.load(bundle_path, weights_only=False)
     replay = RslPPOUpdater(cfg, 2, "cpu")
@@ -127,3 +127,29 @@ def test_integrity_check_detects_corrupted_rollout_before_optimizer():
         updater.update(final)
     for name, value in updater.algorithm.actor.state_dict().items():
         torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+
+
+def test_backtracking_retries_same_batch_at_fixed_rate_and_keeps_update():
+    torch.manual_seed(23)
+    cfg = dict(config(), learning_rate=.01, kl_max_retries=12)
+    updater = RslPPOUpdater(cfg, 2, "cpu")
+    before = deepcopy(updater.algorithm.actor.state_dict())
+    final, _ = collect(updater, "cpu")
+    metrics = updater.update(final)
+    assert updater.algorithm.schedule == "fixed"
+    assert metrics["update_retry_count"] > 0
+    assert metrics["optimizer_steps"] > 0 and not metrics["kl_early_stop"]
+    assert metrics["kl"] <= .04
+    rates = [x["learning_rate"] for x in metrics["update_attempts"]]
+    assert all(b == pytest.approx(a*.5) for a,b in zip(rates,rates[1:]))
+    assert any(not torch.equal(before[k], v) for k,v in updater.algorithm.actor.state_dict().items())
+
+
+def test_native_scheduler_cannot_raise_rate_from_below_its_old_floor():
+    torch.manual_seed(25)
+    cfg = dict(config(), learning_rate=1e-7)
+    updater = RslPPOUpdater(cfg, 2, "cpu")
+    final, _ = collect(updater, "cpu")
+    metrics = updater.update(final)
+    assert metrics["update_learning_rate"] == pytest.approx(1e-7)
+    assert metrics["learning_rate"] < 1e-5

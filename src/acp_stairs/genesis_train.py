@@ -156,8 +156,11 @@ def train(config, reference, resume=None):
                     writer = csv.DictWriter(file, fieldnames=list(row)); writer.writeheader()
                 writer.writerow(row); file.flush()
                 if i % log_interval == 0 or i == config["iterations"] or curriculum_report["curriculum_promoted"] or losses["kl_early_stop"]:
-                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "curriculum_phase_min", "curriculum_phase_max", "curriculum_advanced", "curriculum_retreated", "pre_update_kl_max", "stored_logprob_error_max", "policy_std_min", "post_update_kl_max", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "proposed_action_max", "applied_action_max", "action_clip_fraction", "observation_clip_fraction", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs")}), flush=True)
+                    print(json.dumps({k: row[k] for k in ("iteration", "steps", "mean_reward", "tracking_reward", "penalty_reward", "episodes", "remaining_clip_success", "curriculum_success_rate", "curriculum_coverage", "rollout_phase", "curriculum_phase", "curriculum_promoted", "curriculum_phase_min", "curriculum_phase_max", "curriculum_advanced", "curriculum_retreated", "pre_update_kl_max", "stored_logprob_error_max", "policy_std_min", "post_update_kl_max", "mean_episode_steps", "position_failure_rate", "rotation_failure_rate", "height_failure_rate", "base_error_m", "proposed_action_max", "applied_action_max", "action_clip_fraction", "observation_clip_fraction", "seconds", "kl", "kl_early_stop", "max_attempted_kl", "accepted_epochs", "update_retry_count", "update_learning_rate", "learning_rate", "consecutive_rejections")}), flush=True)
                 iteration = i
+                if losses["consecutive_rejections"] >= config.get("max_consecutive_rejections", 10):
+                    save(i)
+                    raise RuntimeError("PPO made no progress for consecutive updates; saved checkpoint and diagnostic evidence")
                 if i == 1 or i % config["checkpoint_interval"] == 0: save(i)
             save(iteration)
     except KeyboardInterrupt:
