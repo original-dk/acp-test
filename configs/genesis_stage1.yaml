@@ -12,11 +12,6 @@ gamma: 0.99
 gae_lambda: 0.95
 learning_rate: 0.0001
 target_kl: 0.02
-kl_stop_multiplier: 2.0 # accept full-batch KL <= 0.04; otherwise retry same batch
-kl_max_retries: 8
-minimum_learning_rate: 1.0e-8
-maximum_learning_rate: 1.0e-3
-max_consecutive_rejections: 10
 entropy_coefficient: 0.006
 hidden: [512, 256, 128]
 initial_std: 0.3 # implementation choice

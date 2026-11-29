@@ -1,4 +1,4 @@
-"""Replay the first rejected PPO update from recorded tensors, without Genesis."""
+"""Replay a historical batch with native RSL-RL PPO, without Genesis."""
 import argparse
 import json
 
@@ -28,7 +28,7 @@ def main():
     if device.startswith("cuda") and saved["cuda_rng"] is not None:
         torch.cuda.set_rng_state_all(saved["cuda_rng"])
     result = updater.update(tuple(x.to(device) for x in saved["final_state"]))
-    print(json.dumps(dict(recorded_attempted_kl=saved["attempted_kl"], replay_device=device, replay=result), indent=2))
+    print(json.dumps(dict(historical_recorded_kl=saved["attempted_kl"], replay_device=device, replay=result), indent=2))
 
 
 if __name__ == "__main__":
