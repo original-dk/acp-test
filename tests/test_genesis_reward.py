@@ -1,10 +1,26 @@
+import hashlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from acp_stairs.curriculum import EpisodePhaseCurriculum
+from acp_stairs.genesis_data import digest, matches_reference_digest
 from acp_stairs.genesis_env import GenesisTracker
+
+
+def test_reference_digest_accepts_legacy_windows_hash_on_linux(tmp_path):
+    asset = tmp_path / "robot.xml"
+    lf = b"<mujoco>\n</mujoco>\n"
+    crlf = lf.replace(b"\n", b"\r\n")
+    legacy = hashlib.sha256(crlf).hexdigest()
+    asset.write_bytes(lf)
+    canonical = digest(asset)
+    assert matches_reference_digest(asset, legacy)
+    asset.write_bytes(crlf)
+    assert digest(asset) == canonical
+    asset.write_bytes(lf.replace(b"mujoco", b"robot"))
+    assert not matches_reference_digest(asset, legacy)
 
 
 def test_episode_csi_uses_progress_not_population_success_rate():

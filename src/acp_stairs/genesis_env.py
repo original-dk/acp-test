@@ -7,7 +7,7 @@ import mujoco
 import numpy as np
 import torch
 
-from .genesis_data import digest
+from .genesis_data import matches_reference_digest
 from .curriculum import EpisodePhaseCurriculum
 from .scene import ROOT, settings
 from .torch_geometry import height_field, local, quat_matrix, yaw_matrix
@@ -48,11 +48,11 @@ class GenesisTracker:
             self.meta = json.loads(str(z["metadata"]))
             self.ref = {k: torch.as_tensor(z[k], device=self.device, dtype=torch.float32)
                         for k in z.files if k != "metadata"}
-        if digest(config["asset_path"]) != self.meta["asset_sha256"]:
+        if not matches_reference_digest(config["asset_path"], self.meta["asset_sha256"]):
             raise ValueError("Reference robot asset hash mismatch")
         motion_source = Path(config["motion_path"])
         if not motion_source.is_absolute(): motion_source = ROOT / motion_source
-        if digest(motion_source) != self.meta["source_sha256"]:
+        if not matches_reference_digest(motion_source, self.meta["source_sha256"]):
             raise ValueError("Motion source changed; re-run genesis-prepare")
         if self.meta["stairs"] != settings()["stairs"]:
             raise ValueError("Reference terrain mismatch; re-run genesis-prepare")

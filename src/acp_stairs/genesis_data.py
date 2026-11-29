@@ -15,7 +15,16 @@ from .scene import ROOT, body_ids, settings
 
 
 def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    content = Path(path).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(content).hexdigest()
+
+
+def matches_reference_digest(path, expected):
+    content = Path(path).read_bytes()
+    lf = content.replace(b"\r\n", b"\n")
+    # Existing references may store the raw Windows checkout hash.
+    return any(hashlib.sha256(candidate).hexdigest() == expected
+               for candidate in (lf, content, lf.replace(b"\n", b"\r\n")))
 
 
 def lift_penetrating_feet(model, data, qpos, owners):
